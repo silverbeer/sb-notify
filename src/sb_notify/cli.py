@@ -4,11 +4,13 @@
     sb-notify test slack-alerts
     sb-notify routes --source jt --level warn
     sb-notify check
+    sb-notify flush
 
 Exit codes (docs/design.md, "Delivery semantics"):
 
-    0  delivered to at least one sink (or `routes`/`check` found no problem)
-    1  every sink failed
+    0  delivered to at least one sink, or held for quiet hours (`routes`/`check`:
+       no problem found; `flush`: nothing to do, or every sink delivered)
+    1  every sink failed (`flush`: any sink failed, or the state store is unusable)
     2  config or usage error: bad config, invalid event, bad --link/--tag
     3  suppressed: a duplicate dedupe key, or the source is over its rate limit
     4  unrouted: no route matched the event
@@ -23,16 +25,25 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import asdict
 from typing import TextIO
 
 from sb_notify import __version__
-from sb_notify.config import Config, ConfigError, DestinationError, load_config
+from sb_notify.config import (
+    Config,
+    ConfigError,
+    DestinationError,
+    QuietHoursConfig,
+    load_config,
+)
 from sb_notify.event import Event, Level
+from sb_notify.flush import FlushResult, flush
 from sb_notify.registry import get_sink
 from sb_notify.router import NotifyResult, NotifyStatus, deliver_to, notify
 from sb_notify.sinks.base import NotificationConfigError, UnsupportedPlatformError
+from sb_notify.state import StateError, StateStore, state_path
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -68,7 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sb-notify",
-        description="Send routed notifications. Exit codes: 0 delivered, 1 all failed,"
+        description="Send routed notifications. Exit codes: 0 delivered or held, 1 all failed,"
         " 2 config or usage error, 3 suppressed (duplicate or rate limited), 4 unrouted.",
     )
     parser.add_argument("--version", action="version", version=f"sb-notify {__version__}")
@@ -92,6 +103,11 @@ def _parser() -> argparse.ArgumentParser:
         type=_link,
         metavar="LABEL=URL",
         help="a link to show with the event; repeatable",
+    )
+    send.add_argument(
+        "--ignore-quiet-hours",
+        action="store_true",
+        help="send now even inside quiet hours (for a deliberate manual send)",
     )
     send.add_argument(
         "--strict",
@@ -119,6 +135,13 @@ def _parser() -> argparse.ArgumentParser:
     check = commands.add_parser("check", help="validate the config and each sink's environment")
     _config_argument(check)
     check.set_defaults(handler=_check)
+
+    flush_cmd = commands.add_parser(
+        "flush",
+        help="send events held during quiet hours (schedule it at the window's end)",
+    )
+    _config_argument(flush_cmd)
+    flush_cmd.set_defaults(handler=_flush)
     return parser
 
 
@@ -191,8 +214,15 @@ def _send(args: argparse.Namespace, config: Config) -> int:
         )
     except (TypeError, ValueError) as exc:
         return _error(f"invalid event: {exc}")
-    result = notify(event, config=config, dedupe=not args.no_dedupe)
+    result = notify(
+        event,
+        config=config,
+        dedupe=not args.no_dedupe,
+        ignore_quiet_hours=args.ignore_quiet_hours,
+    )
     _report(result, as_json=args.json)
+    if result.status is NotifyStatus.HELD:
+        return EXIT_OK
     if result.status is NotifyStatus.UNROUTED:
         return EXIT_UNROUTED
     if result.status is NotifyStatus.SUPPRESSED:
@@ -240,7 +270,20 @@ def _routes(args: argparse.Namespace, config: Config) -> int:
     fallback = config.fallback_sink
     if fallback and fallback not in routed:
         print(f"fallback: {_describe(config, fallback)}")
+    quiet = config.quiet_hours
+    if quiet is not None:
+        print(f"quiet hours: {_would_hold(quiet, event.level, time.time())}")
     return EXIT_OK
+
+
+def _would_hold(quiet: QuietHoursConfig, level: Level, at: float) -> str:
+    if not quiet.enabled:
+        return "off (enabled = false)"
+    if not quiet.contains(at):
+        return f"not held: outside {quiet.window} right now"
+    if level not in quiet.levels:
+        return f"not held: level {level} is not in quiet_hours.levels"
+    return f"held right now, until {quiet.until}"
 
 
 def _check(args: argparse.Namespace, config: Config) -> int:
@@ -265,7 +308,68 @@ def _check(args: argparse.Namespace, config: Config) -> int:
             f"{name}  {sink_config.type}  {sink_config.destination_env}={env_state}"
             f"  sink config {sink_state}"
         )
+    quiet = config.quiet_hours
+    if quiet is None:
+        print("quiet hours: not configured")
+    else:
+        levels = ",".join(level.value for level in Level if level in quiet.levels)
+        mode = "digest" if quiet.digest else "one by one"
+        state = (
+            "off (enabled = false)"
+            if not quiet.enabled
+            else ("now inside" if quiet.contains(time.time()) else "now outside")
+        )
+        print(f"quiet hours: {quiet.window}, levels {levels}, flush {mode}; {state}")
+    if not _check_state(config):
+        healthy = False
     return EXIT_OK if healthy else EXIT_USAGE
+
+
+def _check_state(config: Config) -> bool:
+    """Print the state store's health; False if quiet hours can't be honoured."""
+    path = state_path(config.state_path)
+    quiet_on = config.quiet_hours is not None and config.quiet_hours.enabled
+    try:
+        store = StateStore(path)
+    except StateError as exc:
+        print(f"state: {path} unavailable ({exc})")
+        if quiet_on:
+            print("state: quiet hours can't hold events; they would be sent at once")
+        return not quiet_on
+    try:
+        held = store.outbox_size()
+        print(f"state: {path} (persistent, schema v{store.version}, {held} held)")
+    except StateError as exc:
+        print(f"state: {path} unreadable ({exc})")
+        return not quiet_on
+    finally:
+        store.close()
+    return True
+
+
+def _flush(args: argparse.Namespace, config: Config) -> int:
+    result = flush(config=config)
+    _report_flush(result)
+    return EXIT_OK if result.ok else EXIT_FAILED
+
+
+def _report_flush(result: FlushResult) -> None:
+    if result.error:
+        print(f"error: {result.error}")
+        return
+    if result.held_until:
+        print(f"inside quiet hours until {result.held_until}: nothing flushed")
+        return
+    if not result.sinks:
+        print("nothing to flush")
+    for s in result.sinks:
+        state = "ok" if s.delivered else "failed"
+        line = (
+            f"{s.sink}  {s.type}  {state}  events={s.events} sent={s.sent} attempts={s.attempts}"
+        )
+        if s.error:
+            line += f"  {s.error}"
+        print(line)
 
 
 def _describe(config: Config, name: str) -> str:
@@ -281,6 +385,8 @@ def _report(result: NotifyResult, *, as_json: bool) -> None:
         print("unrouted: no route matches this event")
     if result.status is NotifyStatus.SUPPRESSED:
         print(f"suppressed: {result.reason}")
+    if result.status is NotifyStatus.HELD:
+        print(f"held until {result.held_until}")
     if result.error:
         print(f"error: {result.error}")
     for o in result.outcomes:
@@ -299,6 +405,7 @@ def _as_json(result: NotifyResult) -> dict[str, object]:
         "delivered": result.delivered,
         "error": result.error,
         "reason": None if result.reason is None else str(result.reason),
+        "held_until": result.held_until,
         "outcomes": [asdict(o) for o in result.outcomes],
     }
 

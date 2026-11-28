@@ -8,6 +8,9 @@ Routed alerts, where the config picks the sinks::
     from sb_notify import notify
     notify(source="jt", kind="jt.disk", level="warn", title="Disk 91.5% used")
 
+Events held during quiet hours go out with ``flush()`` (or the next
+``notify()`` after the window).
+
 Direct send, for destinations the application owns::
 
     from sb_notify import Event, get_sink
@@ -20,6 +23,7 @@ import logging
 
 from sb_notify.config import Config, ConfigError, load_config
 from sb_notify.event import Event, Level
+from sb_notify.flush import FlushResult, SinkFlush, flush
 from sb_notify.registry import get_sink
 from sb_notify.router import (
     NotifyError,
@@ -44,18 +48,21 @@ __all__ = [
     "DeliveryError",
     "DeliveryResult",
     "Event",
+    "FlushResult",
     "InvalidDestinationError",
     "Level",
     "NotificationConfigError",
     "NotifyError",
     "NotifyResult",
     "NotifyStatus",
+    "SinkFlush",
     "SinkOutcome",
     "StateError",
     "StateStore",
     "SuppressReason",
     "UnsupportedPlatformError",
     "__version__",
+    "flush",
     "get_sink",
     "load_config",
     "notify",
