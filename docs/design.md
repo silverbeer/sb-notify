@@ -42,7 +42,7 @@ sb-notify send --source jt --level warn --title "Disk 91.5% used" --dedupe-key j
 |---|---|---|
 | `ChannelAdapter` contract: destination validation, `DeliveryResult`, `DeliveryError(retryable, retry_after)`, `classify_failure`, secret-safe errors | `missing-table/backend/notifications/adapters/base.py` | **Extract** as the sink contract. Already has no ties to the app (imports only httpx, os and the client libs). |
 | Telegram, Slack and Discord adapters, plus a contract test suite | `missing-table/backend/notifications/adapters/*.py`, `tests/unit/test_notification_adapters.py` | **Port** as the first three sinks |
-| `telegram-notify`, `discord-notify` | own repos (typed, tested, sync + async, Python 3.12+) | **Depend on** them, don't absorb them |
+| `telegram-notify`, `discord-notify` | own repos | **Not used as dependencies** (decided in SB-1835): neither ships `py.typed`, both call module-level `httpx.post` (no injectable transport, so no URL redaction or mock transport), and `DiscordError` drops the HTTP status. The sinks call the APIs directly with httpx; the code they replaced was ~10 lines per platform. Telegram escaping matches `telegram_notify.escape` and a test pins it. |
 | Resend email | `missing-table/backend/services/email_outbound.py` | Pattern for the **email sink** |
 
 ## Design
@@ -168,7 +168,7 @@ Every send logs one structured line: source, level, sink names, outcome and late
 
 ### Packaging
 
-- Python ≥3.12, `uv`. Installed as a git dependency, `sb-notify @ git+https://github.com/silverbeer/sb-notify`, the same way as `telegram-notify` today.
+- Python ≥3.12, `uv`, ships `py.typed`. Installed as a git dependency, `sb-notify @ git+https://github.com/silverbeer/sb-notify`.
 - `uv tool install` for the CLI on workstations.
 - CI: pytest (≥90% coverage), ruff, mypy strict, plus an adapter contract test suite every sink must pass.
 
@@ -192,3 +192,9 @@ Every send logs one structured line: source, level, sink names, outcome and late
 4. **Every service moves to the shared model as soon as possible**, including missing-table's dispatcher (via the direct-send layer). MT's adapter copies get deleted once it's migrated.
 5. **Discord is set up** and is used for messaging and for MT and match-scraper notifications (direct send), not for ops alerts.
 6. **Business events are first-class (added 2026-11-28).** A new MT invite request must reach a Slack channel. Events carry a `kind` (`mt.invite_request`) and routes can match on it. MT's existing operator ping (`notifications/invite_request_alerts.py`, SB-1313, currently Discord/Telegram from env) becomes `notify(source="mt-backend", kind="mt.invite_request", level="info", ...)`. Quiet hours apply, so an overnight request shows up in the morning digest. Requester-typed fields keep their `@` defanging.
+
+## Security notes
+
+- **httpx logs request URLs at INFO**, and those URLs contain the Telegram bot token and webhook secret paths. sb-notify adds a filter to the `httpx` logger that cuts the URL down to `scheme://host/[redacted]`. It applies only while one of its own sinks is sending (tracked with a ContextVar), so host apps' own httpx logs are untouched. Contract tests capture DEBUG logs and assert that no secret appears.
+- Webhook destinations are validated against anchored patterns (the SSRF guard), and redirects are never followed.
+- Discord payloads set `allowed_mentions: {"parse": []}` in addition to defanging `@`.
