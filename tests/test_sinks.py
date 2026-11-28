@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 import httpx
 import pytest
-from conftest import DISCORD_URL, SLACK_URL, TELEGRAM_CHAT, TELEGRAM_TOKEN, answer
+from conftest import (
+    DISCORD_URL,
+    EMAIL_FROM,
+    EMAIL_TO,
+    RESEND_KEY,
+    SLACK_URL,
+    TELEGRAM_CHAT,
+    TELEGRAM_TOKEN,
+    answer,
+)
 
 from sb_notify import Event, Level
 from sb_notify.formatting import LEVEL_MARKERS
-from sb_notify.sinks import discord, slack, telegram
+from sb_notify.sinks import discord, email, slack, telegram
 from sb_notify.sinks.base import (
     DeliveryError,
     DeliveryResult,
@@ -19,6 +29,7 @@ from sb_notify.sinks.base import (
     NotificationConfigError,
 )
 from sb_notify.sinks.discord import NO_MENTIONS, DiscordSink
+from sb_notify.sinks.email import EmailSink
 from sb_notify.sinks.slack import SlackSink
 from sb_notify.sinks.telegram import TelegramSink
 
@@ -300,3 +311,179 @@ class TestTelegram:
 
     def test_has_no_threads(self) -> None:
         assert TelegramSink().capabilities == frozenset()
+
+
+RESEND_OK = httpx.Response(200, json={"id": "email-id-1"})
+
+
+@pytest.mark.usefixtures("resend_env")
+class TestEmail:
+    @pytest.mark.parametrize(
+        "value", ["a@b.co", "ops@example.com,oncall@example.org", "a@b.co , c+tag@d.e.f"]
+    )
+    def test_accepts(self, value: str) -> None:
+        EmailSink().validate_destination(value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "no-at.example.com",
+            "a@nodot",
+            "a@b.co,",
+            "a@b.co,,c@d.co",
+            "a b@c.co",
+            "Ops <ops@example.com>",
+            "a@b.co\nBcc: c@d.co",
+        ],
+    )
+    def test_rejects(self, value: str) -> None:
+        with pytest.raises(InvalidDestinationError):
+            EmailSink().validate_destination(value)
+
+    def test_payload_shape(self) -> None:
+        recorder = answer(RESEND_OK)
+        event = Event(
+            source="jt",
+            kind="jt.disk",
+            level=Level.WARN,
+            title="Disk 91.5% used",
+            body="39 GB free",
+            links=(("Dashboard", "https://grafana.test/d/1?a=1&b=2"),),
+        )
+        result = EmailSink(transport=recorder.transport).send_event(EMAIL_TO, event)
+        assert str(recorder.last.url) == "https://api.resend.com/emails"
+        body = _body(recorder.last)
+        text = (
+            f"{LEVEL_MARKERS[Level.WARN]} [WARN] jt: Disk 91.5% used\n\n39 GB free\n\n"
+            "Dashboard: https://grafana.test/d/1?a=1&b=2\n\njt · jt.disk"
+        )
+        assert body == {
+            "from": EMAIL_FROM,
+            "to": ["ops@example.com", "oncall@example.org"],
+            "subject": "[WARN] jt: Disk 91.5% used",
+            "text": text,
+            "html": email.to_html(text),
+        }
+        assert '<a href="https://grafana.test/d/1?a=1&amp;b=2">' in str(body["html"])
+        assert result == DeliveryResult(message_ref="email-id-1")
+
+    def test_single_recipient_is_still_a_list(self) -> None:
+        recorder = answer(RESEND_OK)
+        EmailSink(transport=recorder.transport).send("solo@example.com", "hi")
+        assert _body(recorder.last)["to"] == ["solo@example.com"]
+
+    def test_plain_send_subject(self) -> None:
+        recorder = answer(RESEND_OK)
+        EmailSink(transport=recorder.transport).send(EMAIL_TO, "  Backup   done \nall good")
+        body = _body(recorder.last)
+        assert body["subject"] == "sb-notify: Backup done"
+        assert body["text"] == "  Backup   done \nall good"
+
+    def test_plain_send_without_a_first_line(self) -> None:
+        recorder = answer(RESEND_OK)
+        EmailSink(transport=recorder.transport).send(EMAIL_TO, "\nbody only")
+        assert _body(recorder.last)["subject"] == "sb-notify"
+
+    def test_subject_is_one_line_and_capped(self) -> None:
+        recorder = answer(RESEND_OK)
+        event = Event(source="jt\nx", title="T" * 1000 + "\nsecond")
+        EmailSink(transport=recorder.transport).send_event(EMAIL_TO, event)
+        subject = str(_body(recorder.last)["subject"])
+        assert "\n" not in subject and len(subject) <= email.SUBJECT_MAX
+        assert subject.startswith("[INFO] jt x: TTT") and subject.endswith("…")
+
+    def test_subject_line_without_a_marker(self) -> None:
+        assert email.subject_line("plain first\nrest") == "plain first"
+
+    def test_auth_header_carries_the_key(self) -> None:
+        recorder = answer(RESEND_OK)
+        EmailSink(transport=recorder.transport).send(EMAIL_TO, "hi")
+        assert recorder.last.headers["Authorization"] == f"Bearer {RESEND_KEY}"
+
+    @pytest.mark.parametrize("status", [401, 422, 500])
+    def test_key_and_recipients_never_leak(
+        self, status: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        echo = {"name": "error", "message": f"bad key {RESEND_KEY} for {EMAIL_TO}"}
+        recorder = answer(httpx.Response(status, json=echo))
+        with pytest.raises(DeliveryError) as exc:
+            EmailSink(transport=recorder.transport).send(EMAIL_TO, "hi")
+        logging.getLogger("app").exception("send failed")
+        for secret in (RESEND_KEY, "ops@example.com", "oncall@example.org"):
+            assert secret not in str(exc.value)
+            assert secret not in caplog.text
+        assert str(exc.value) == f"email send failed: HTTP {status}"
+
+    @pytest.mark.parametrize("name", ["daily_quota_exceeded", "monthly_quota_exceeded"])
+    def test_quota_exceeded_is_final(self, name: str) -> None:
+        body = {"statusCode": 429, "name": name, "message": "You have reached your quota"}
+        recorder = answer(httpx.Response(429, json=body))
+        with pytest.raises(DeliveryError) as exc:
+            EmailSink(transport=recorder.transport).send(EMAIL_TO, "hi")
+        assert str(exc.value) == "email send failed: HTTP 429"
+        assert exc.value.retryable is False
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (429, {"statusCode": 429, "name": "rate_limit_exceeded", "message": "slow"}),
+            (429, None),
+            (500, {"name": "internal_server_error"}),
+            (503, None),
+        ],
+    )
+    def test_rate_limit_and_server_errors_are_retryable(self, status: int, body: object) -> None:
+        response = httpx.Response(status, json=body) if body else httpx.Response(status)
+        with pytest.raises(DeliveryError) as exc:
+            EmailSink(transport=answer(response).transport).send(EMAIL_TO, "hi")
+        assert exc.value.retryable is True
+
+    @pytest.mark.parametrize("missing", ["RESEND_API_KEY", "SB_NOTIFY_EMAIL_FROM"])
+    def test_missing_env_raises_config_error(
+        self, missing: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(missing)
+        recorder = answer(RESEND_OK)
+        with pytest.raises(NotificationConfigError, match=missing):
+            EmailSink(transport=recorder.transport).send(EMAIL_TO, "hi")
+        with pytest.raises(NotificationConfigError):
+            EmailSink().check_config()
+        assert recorder.requests == []
+
+    def test_check_config_passes_with_both(self) -> None:
+        EmailSink().check_config()
+
+    @pytest.mark.parametrize("body", [b"", b"not json", b"[1]"])
+    def test_success_without_an_id(self, body: bytes) -> None:
+        recorder = answer(httpx.Response(200, content=body))
+        assert EmailSink(transport=recorder.transport).send(EMAIL_TO, "hi").message_ref is None
+
+    def test_html_escapes_user_text(self) -> None:
+        recorder = answer(RESEND_OK)
+        event = Event(
+            source="mt-backend",
+            title="<script>alert(1)</script>",
+            body='Name: "Bob" & <b>co</b>\nsee https://x.test/a?b=1&c=2.',
+            links=(("<img src=x>", 'https://y.test/"onclick="x'),),
+        )
+        EmailSink(transport=recorder.transport).send_event(EMAIL_TO, event)
+        markup = str(_body(recorder.last)["html"])
+        assert "<script>" not in markup and "<b>" not in markup and "<img" not in markup
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in markup
+        assert "&quot;Bob&quot; &amp; &lt;b&gt;co&lt;/b&gt;<br>see " in markup
+        assert '<a href="https://x.test/a?b=1&amp;c=2">https://x.test/a?b=1&amp;c=2</a>.' in markup
+        assert 'href="https://y.test/&quot;onclick=&quot;x"' in markup
+        assert markup.count("<a ") == 2
+
+    def test_to_html_paragraphs(self) -> None:
+        assert email.to_html("a\nb\n\nc") == "<p>a<br>b</p>\n<p>c</p>"
+
+    def test_link_lines_are_one_line(self) -> None:
+        event = Event(source="jt", title="t", links=(("Run\n#1", "https://ci.test/a b\nc"),))
+        text = EmailSink().format_event(event)
+        assert "Run #1: https://ci.test/a%20bc" in text.split("\n\n")
+
+    def test_has_no_threads(self) -> None:
+        with pytest.raises(NotImplementedError):
+            EmailSink().send_in_thread(EMAIL_TO, "x", None, "t")

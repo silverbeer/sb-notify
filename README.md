@@ -52,6 +52,18 @@ sinks = ["slack-alerts"]
 # continue = true                          # ...unless a route says continue
 ```
 
+Sink types and the environment each needs (besides its destination):
+
+| `type` | Destination | Environment |
+|---|---|---|
+| `slack` | incoming webhook URL | none |
+| `discord` | webhook URL | none |
+| `telegram` | chat id or `@channel` | `TELEGRAM_BOT_TOKEN` |
+| `email` | address(es), comma-separated | `RESEND_API_KEY`, `SB_NOTIFY_EMAIL_FROM` (sender on a Resend-verified domain) |
+
+Email goes through Resend. On the free plan (100 a day, 3,000 a month, one
+per recipient) a quota-exceeded answer is final and is not retried.
+
 A route's `match` can test `kind`, `level` and `source` (lists) and `tags`
 (every pair must match); an empty `match` takes everything. An event no route
 matches is dropped, with a log line. `[defaults] fallback_sink = "<name>"`

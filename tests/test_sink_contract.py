@@ -28,7 +28,7 @@ from sb_notify.sinks.base import (
 SINKS = registry.all_sinks()
 IDS = [sink.id for sink in SINKS]
 
-pytestmark = pytest.mark.usefixtures("telegram_token")
+pytestmark = pytest.mark.usefixtures("telegram_token", "resend_env")
 
 
 def _fresh(sink: Sink, recorder: Recorder) -> Sink:

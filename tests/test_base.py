@@ -58,6 +58,17 @@ class TestClassifyFailure:
     def test_wait_from_the_body(self, body: object, wait: float | None) -> None:
         assert classify_failure(_status_error(429, json=body)) == (True, wait)
 
+    @pytest.mark.parametrize("name", ["daily_quota_exceeded", "monthly_quota_exceeded"])
+    def test_quota_exhausted_429_is_final(self, name: str) -> None:
+        exc = _status_error(429, headers={"Retry-After": "60"}, json={"name": name})
+        assert classify_failure(exc) == (False, 60.0)
+
+    def test_other_named_429_is_retryable(self) -> None:
+        assert classify_failure(_status_error(429, json={"name": "rate_limit_exceeded"})) == (
+            True,
+            None,
+        )
+
     def test_unparseable_body(self) -> None:
         assert classify_failure(_status_error(503, text="<html>")) == (True, None)
 
