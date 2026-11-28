@@ -10,7 +10,7 @@ Exit codes (docs/design.md, "Delivery semantics"):
     0  delivered to at least one sink (or `routes`/`check` found no problem)
     1  every sink failed
     2  config or usage error: bad config, invalid event, bad --link/--tag
-    3  suppressed by dedupe (reserved; dedupe is not built yet)
+    3  suppressed: a duplicate dedupe key, or the source is over its rate limit
     4  unrouted: no route matched the event
 
 Output names sinks, types and destination env var names, never a
@@ -69,7 +69,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sb-notify",
         description="Send routed notifications. Exit codes: 0 delivered, 1 all failed,"
-        " 2 config or usage error, 3 suppressed (dedupe, reserved), 4 unrouted.",
+        " 2 config or usage error, 3 suppressed (duplicate or rate limited), 4 unrouted.",
     )
     parser.add_argument("--version", action="version", version=f"sb-notify {__version__}")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -77,7 +77,14 @@ def _parser() -> argparse.ArgumentParser:
     send = commands.add_parser("send", help="send an event wherever the config routes it")
     _event_arguments(send, title=True)
     send.add_argument("--body", help="message body; '-' reads it from stdin")
-    send.add_argument("--dedupe-key", help="key for suppressing repeats (dedupe: later)")
+    send.add_argument(
+        "--dedupe-key", help="repeats of this key within the dedupe window are suppressed"
+    )
+    send.add_argument(
+        "--no-dedupe",
+        action="store_true",
+        help="skip the dedupe check for this send (rate limits still apply)",
+    )
     send.add_argument(
         "--link",
         action="append",
@@ -184,10 +191,12 @@ def _send(args: argparse.Namespace, config: Config) -> int:
         )
     except (TypeError, ValueError) as exc:
         return _error(f"invalid event: {exc}")
-    result = notify(event, config=config)
+    result = notify(event, config=config, dedupe=not args.no_dedupe)
     _report(result, as_json=args.json)
     if result.status is NotifyStatus.UNROUTED:
         return EXIT_UNROUTED
+    if result.status is NotifyStatus.SUPPRESSED:
+        return EXIT_SUPPRESSED
     if not result.delivered:
         return EXIT_FAILED
     if args.strict and any(not o.delivered or o.used_fallback for o in result.outcomes):
@@ -270,6 +279,8 @@ def _report(result: NotifyResult, *, as_json: bool) -> None:
         return
     if result.status is NotifyStatus.UNROUTED:
         print("unrouted: no route matches this event")
+    if result.status is NotifyStatus.SUPPRESSED:
+        print(f"suppressed: {result.reason}")
     if result.error:
         print(f"error: {result.error}")
     for o in result.outcomes:
@@ -287,6 +298,7 @@ def _as_json(result: NotifyResult) -> dict[str, object]:
         "status": str(result.status),
         "delivered": result.delivered,
         "error": result.error,
+        "reason": None if result.reason is None else str(result.reason),
         "outcomes": [asdict(o) for o in result.outcomes],
     }
 

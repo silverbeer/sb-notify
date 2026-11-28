@@ -9,6 +9,13 @@ nothing is raised: a broken alert path must not crash the job it reports on,
 so the outcome comes back as a `NotifyResult` and goes to one log line on the
 `sb_notify` logger. `strict=True` raises instead.
 
+Before sending, a routed event passes two checks against the state store
+(`sb_notify.state`): a repeat of a `dedupe_key` delivered within the dedupe
+window, or a source over its per-minute cap, is SUPPRESSED and nothing is
+sent. A key is recorded only once the event reached at least one sink, so a
+failed send never suppresses its retry. Both checks fail open: if the store
+can't be opened or written, the event is sent and one warning is logged.
+
 Neither the log line nor the result ever holds a destination or an env value:
 error text comes only from sb-notify's own safe exceptions, and anything else
 is reduced to its type name.
@@ -24,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from sb_notify.config import (
     Config,
@@ -42,6 +49,7 @@ from sb_notify.sinks.base import (
     NotificationConfigError,
     UnsupportedPlatformError,
 )
+from sb_notify.state import StateError, StateStore, state_path
 
 logger = logging.getLogger("sb_notify")
 
@@ -57,16 +65,25 @@ _SAFE_ERRORS = (
     DestinationError,
     InvalidDestinationError,
     NotificationConfigError,
+    StateError,
     UnsupportedPlatformError,
 )
 
 
 class NotifyStatus(StrEnum):
-    """Overall outcome of one notify() call. Dedupe and quiet hours add more."""
+    """Overall outcome of one notify() call. Quiet hours add more."""
 
     DELIVERED = "delivered"
     FAILED = "failed"
     UNROUTED = "unrouted"
+    SUPPRESSED = "suppressed"
+
+
+class SuppressReason(StrEnum):
+    """Why a SUPPRESSED result sent nothing."""
+
+    DUPLICATE = "duplicate"
+    RATE_LIMITED = "rate_limited"
 
 
 @dataclass(frozen=True)
@@ -87,6 +104,8 @@ class NotifyResult:
     outcomes: tuple[SinkOutcome, ...] = ()
     # Why nothing was attempted (bad config, bad event). Safe text.
     error: str | None = None
+    # Set when status is SUPPRESSED.
+    reason: SuppressReason | None = None
 
     @property
     def delivered(self) -> bool:
@@ -125,6 +144,31 @@ def _config(config: Config | str | os.PathLike[str] | None) -> Config:
         return cached
 
 
+_stores: dict[Path, StateStore] = {}
+_stores_lock = threading.Lock()
+# State paths already warned about, so a broken store logs once per process.
+_state_warned: set[str] = set()
+
+
+def clear_state_cache() -> None:
+    """Close cached state stores and forget fail-open warnings."""
+    with _stores_lock:
+        for store in _stores.values():
+            store.close()
+        _stores.clear()
+        _state_warned.clear()
+
+
+def _store_for(config: Config) -> StateStore:
+    path = state_path(config.state_path)
+    with _stores_lock:
+        store = _stores.get(path)
+        if store is None:
+            # A failed open is not cached: the next call tries again.
+            store = _stores[path] = StateStore(path)
+        return store
+
+
 def notify(
     event: Event | None = None,
     *,
@@ -132,6 +176,9 @@ def notify(
     strict: bool = False,
     on_result: Callable[[NotifyResult], None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    dedupe: bool = True,
+    state: StateStore | None = None,
+    now: Callable[[], float] | None = None,
     **event_fields: Any,
 ) -> NotifyResult:
     """Route `event` (or an Event built from `event_fields`) to its sinks.
@@ -140,6 +187,12 @@ def notify(
     `$SB_NOTIFY_CONFIG` or `~/.config/sb-notify/config.toml`, read once per
     path and cached. `on_result` sees every result; an exception in it is
     logged and dropped. `sleep` is how retries wait (replaceable in tests).
+
+    `dedupe=False` skips the dedupe check for this call (rate limits still
+    apply). `state` is the store for dedupe and rate limits; by default the
+    file at `$SB_NOTIFY_STATE`, the config's `[state] path` or
+    `~/.local/state/sb-notify/state.db`, opened once per path. `now` is the
+    wall clock in epoch seconds, `time.time` by default (replaceable in tests).
 
     Never raises unless `strict`: then a config problem raises ConfigError,
     a bad event its ValueError/TypeError, and a result with nothing delivered
@@ -160,7 +213,15 @@ def notify(
         try:
             loaded = _config(config)
             routed = loaded.resolve(built)
-            result = _route(loaded, built, routed, sleep)
+            result = _route(
+                loaded,
+                built,
+                routed,
+                sleep,
+                _State(loaded, state),
+                now or time.time,
+                dedupe=dedupe,
+            )
         except Exception as exc:
             raised = exc
             result = NotifyResult(NotifyStatus.FAILED, error=_safe(exc))
@@ -189,7 +250,8 @@ def deliver_to(
     """Send `event` to the one configured sink `sink_name`, ignoring routes.
 
     For checking a sink end to end (`sb-notify test`). Same retries and safe
-    errors as `notify()`, but no fallback: the point is to test this sink.
+    errors as `notify()`, but no fallback, dedupe or rate limit: the point is
+    to test this sink.
     Raises ConfigError if the config cannot be loaded or has no such sink;
     a failed send comes back as a FAILED result.
     """
@@ -212,11 +274,71 @@ def _event(event: Event | None, event_fields: dict[str, Any]) -> Event:
     return event
 
 
+_T = TypeVar("_T")
+
+
+class _State:
+    """The state store for one notify() call, opened on first use, failing open.
+
+    Any error opening or using the store makes `call` return None, which the
+    checks read as "not suppressed"; it is logged once per path per process.
+    """
+
+    def __init__(self, config: Config, store: StateStore | None) -> None:
+        self.config = config
+        self.store = store
+        self.broken = False
+
+    def call(self, operation: Callable[[StateStore], _T]) -> _T | None:
+        if self.broken:
+            return None
+        try:
+            if self.store is None:
+                self.store = _store_for(self.config)
+            return operation(self.store)
+        except Exception as exc:
+            self.broken = True
+            self._warn(exc)
+            return None
+
+    def _warn(self, exc: Exception) -> None:
+        if self.store is not None:
+            where = str(self.store.path or "memory")
+        else:
+            where = str(state_path(self.config.state_path))
+        with _stores_lock:
+            if where in _state_warned:
+                return
+            _state_warned.add(where)
+        logger.warning(
+            "sb_notify state store %s unavailable (%s): dedupe and rate limit skipped",
+            where,
+            _safe(exc),
+        )
+
+
 def _route(
-    config: Config, event: Event, routed: tuple[str, ...], sleep: Callable[[float], None]
+    config: Config,
+    event: Event,
+    routed: tuple[str, ...],
+    sleep: Callable[[float], None],
+    state: _State,
+    now: Callable[[], float],
+    *,
+    dedupe: bool,
 ) -> NotifyResult:
     if not routed:
         return NotifyResult(NotifyStatus.UNROUTED)
+    at = now()
+    key = event.dedupe_key if dedupe and config.dedupe.enabled else None
+    if key is not None:
+        window = config.dedupe_window(event)
+        if state.call(lambda store: store.suppress_duplicate(key, window, at)):
+            return NotifyResult(NotifyStatus.SUPPRESSED, reason=SuppressReason.DUPLICATE)
+    if config.rate_limit.enabled:
+        cap = config.rate_limit.per_source_per_minute
+        if state.call(lambda store: store.rate_limited(event.source, cap, at)):
+            return NotifyResult(NotifyStatus.SUPPRESSED, reason=SuppressReason.RATE_LIMITED)
     budget = _Budget(MAX_RETRY_WAIT_SECONDS)
     outcomes = [_deliver(config.sinks[name], event, sleep, budget) for name in routed]
     fallback = config.fallback_sink
@@ -225,6 +347,9 @@ def _route(
             _deliver(config.sinks[fallback], event, sleep, budget, attempts=1, fallback=True)
         )
     delivered = any(o.delivered for o in outcomes)
+    if delivered and key is not None:
+        # Only now: a send that failed everywhere must not suppress its retry.
+        state.call(lambda store: store.record_delivery(key, at))
     return NotifyResult(
         NotifyStatus.DELIVERED if delivered else NotifyStatus.FAILED, tuple(outcomes)
     )
@@ -310,11 +435,12 @@ def _log(
         "fallback": next((o.sink for o in result.outcomes if o.used_fallback), None),
         "latency_ms": latency_ms,
         "error": result.error,
+        "reason": None if result.reason is None else str(result.reason),
     }
     level = logging.WARNING if result.status is NotifyStatus.FAILED else logging.INFO
     logger.log(
         level,
-        "notify outcome=%s source=%s kind=%s level=%s sinks=%s delivered=%s latency_ms=%d%s",
+        "notify outcome=%s source=%s kind=%s level=%s sinks=%s delivered=%s latency_ms=%d%s%s",
         result.status,
         fields["source"],
         fields["kind"] or "-",
@@ -322,6 +448,7 @@ def _log(
         ",".join(routed) or "-",
         ",".join(delivered) or "-",
         latency_ms,
+        f" reason={result.reason}" if result.reason is not None else "",
         _failures(result),
         extra={"sb_notify": record},
     )

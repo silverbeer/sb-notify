@@ -15,6 +15,15 @@ loaded, so a typo fails at startup rather than when an alert finally fires:
     [defaults]
     fallback_sink = "slack-alerts"
 
+    [dedupe]                    # repeats of a dedupe_key within the window
+    window = "1h"               # are suppressed; [[routes]] dedupe_window overrides
+
+    [rate_limit]
+    per_source_per_minute = 20
+
+    [state]
+    path = "~/.local/state/sb-notify/state.db"   # $SB_NOTIFY_STATE wins
+
 Destinations are secrets, so the config names only the environment variable
 holding each one. The variable is read at send time (`SinkConfig.destination`),
 never here, and its value is never part of an error message.
@@ -37,14 +46,23 @@ from sb_notify.event import KIND_PATTERN, Event, Level
 CONFIG_ENV = "SB_NOTIFY_CONFIG"
 DEFAULT_PATH = Path("~/.config/sb-notify/config.toml")
 
-# Reserved for the dedupe, rate-limit and quiet-hours tickets: accepted, unread.
-RESERVED_TABLES = frozenset({"quiet_hours", "dedupe", "rate_limit"})
-_TOP_LEVEL = frozenset({"sinks", "routes", "defaults"}) | RESERVED_TABLES
+# Reserved for the quiet-hours ticket: accepted, unread.
+RESERVED_TABLES = frozenset({"quiet_hours"})
+_TOP_LEVEL = (
+    frozenset({"sinks", "routes", "defaults", "dedupe", "rate_limit", "state"}) | RESERVED_TABLES
+)
 _SINK_KEYS = frozenset({"type", "destination_env"})
-_ROUTE_KEYS = frozenset({"match", "sinks", "continue"})
+_ROUTE_KEYS = frozenset({"match", "sinks", "continue", "dedupe_window"})
 _MATCH_LISTS = ("kind", "level", "source")
 _MATCH_KEYS = frozenset({*_MATCH_LISTS, "tags"})
 _DEFAULTS_KEYS = frozenset({"fallback_sink"})
+_DEDUPE_KEYS = frozenset({"enabled", "window"})
+_RATE_LIMIT_KEYS = frozenset({"enabled", "per_source_per_minute"})
+_STATE_KEYS = frozenset({"path"})
+
+DEFAULT_DEDUPE_WINDOW = 3600.0
+DEFAULT_PER_SOURCE_PER_MINUTE = 20
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
 class ConfigError(ValueError):
@@ -101,11 +119,31 @@ class Match:
 
 @dataclass(frozen=True)
 class Route:
-    """Send matching events to `sinks`. `continue_` is the TOML key `continue`."""
+    """Send matching events to `sinks`. `continue_` is the TOML key `continue`.
+
+    `dedupe_window` (seconds) overrides `[dedupe] window` for events it takes.
+    """
 
     match: Match
     sinks: tuple[str, ...]
     continue_: bool = False
+    dedupe_window: float | None = None
+
+
+@dataclass(frozen=True)
+class DedupeConfig:
+    """Suppress repeats of an event's `dedupe_key` within `window` seconds."""
+
+    enabled: bool = True
+    window: float = DEFAULT_DEDUPE_WINDOW
+
+
+@dataclass(frozen=True)
+class RateLimitConfig:
+    """Cap routed sends per event source per minute."""
+
+    enabled: bool = True
+    per_source_per_minute: int = DEFAULT_PER_SOURCE_PER_MINUTE
 
 
 @dataclass(frozen=True)
@@ -115,9 +153,24 @@ class Config:
     fallback_sink: str | None = None
     # Where it was loaded from, for messages; None when built from a mapping.
     path: Path | None = None
+    dedupe: DedupeConfig = DedupeConfig()
+    rate_limit: RateLimitConfig = RateLimitConfig()
+    # `[state] path`; `$SB_NOTIFY_STATE` still wins (`state.state_path`).
+    state_path: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "sinks", MappingProxyType(dict(self.sinks)))
+
+    def matched_routes(self, event: Event) -> tuple[Route, ...]:
+        """The routes that take `event`: up to and including the first without `continue`."""
+        matched: list[Route] = []
+        for route in self.routes:
+            if not route.match.matches(event):
+                continue
+            matched.append(route)
+            if not route.continue_:
+                break
+        return tuple(matched)
 
     def resolve(self, event: Event) -> tuple[str, ...]:
         """Sink names for `event`, in route order, each once.
@@ -126,13 +179,27 @@ class Config:
         matching go on, and the sinks of every matched route add up.
         """
         names: list[str] = []
-        for route in self.routes:
-            if not route.match.matches(event):
-                continue
+        for route in self.matched_routes(event):
             names.extend(name for name in route.sinks if name not in names)
-            if not route.continue_:
-                break
         return tuple(names)
+
+    def dedupe_window(self, event: Event) -> float:
+        """Seconds: the first matched route's `dedupe_window`, else `[dedupe] window`."""
+        for route in self.matched_routes(event):
+            if route.dedupe_window is not None:
+                return route.dedupe_window
+        return self.dedupe.window
+
+
+def parse_duration(value: str) -> float:
+    """Seconds in a duration like `30s`, `15m`, `1h` or `1d`. Raises ValueError."""
+    match = re.fullmatch(r"\s*([0-9]+)\s*([smhd])\s*", value)
+    if match is None:
+        raise ValueError(f"{value!r} is not a duration (e.g. '30s', '15m', '1h', '1d')")
+    seconds = int(match.group(1)) * _DURATION_UNITS[match.group(2)]
+    if seconds <= 0:
+        raise ValueError(f"{value!r} must be longer than zero")
+    return float(seconds)
 
 
 def config_path(path: str | os.PathLike[str] | None = None) -> Path:
@@ -180,7 +247,63 @@ def _parse(data: Mapping[str, Any], path: Path | None) -> Config:
             raise ConfigError("defaults.fallback_sink must be a string")
         if fallback not in sinks:
             raise ConfigError(f"defaults.fallback_sink names unknown sink {fallback!r}")
-    return Config(sinks=sinks, routes=routes, fallback_sink=fallback, path=path)
+    return Config(
+        sinks=sinks,
+        routes=routes,
+        fallback_sink=fallback,
+        path=path,
+        dedupe=_parse_dedupe(_table(data.get("dedupe", {}), "[dedupe]")),
+        rate_limit=_parse_rate_limit(_table(data.get("rate_limit", {}), "[rate_limit]")),
+        state_path=_parse_state(_table(data.get("state", {}), "[state]"), path),
+    )
+
+
+def _parse_dedupe(table: Mapping[str, Any]) -> DedupeConfig:
+    _no_unknown_keys(table, _DEDUPE_KEYS, "key in [dedupe]")
+    window = DEFAULT_DEDUPE_WINDOW
+    if "window" in table:
+        window = _duration(table["window"], "dedupe.window")
+    return DedupeConfig(enabled=_bool(table, "enabled", "dedupe"), window=window)
+
+
+def _parse_rate_limit(table: Mapping[str, Any]) -> RateLimitConfig:
+    _no_unknown_keys(table, _RATE_LIMIT_KEYS, "key in [rate_limit]")
+    cap = table.get("per_source_per_minute", DEFAULT_PER_SOURCE_PER_MINUTE)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        raise ConfigError("rate_limit.per_source_per_minute must be a positive integer")
+    return RateLimitConfig(
+        enabled=_bool(table, "enabled", "rate_limit"), per_source_per_minute=cap
+    )
+
+
+def _parse_state(table: Mapping[str, Any], config_file: Path | None) -> Path | None:
+    _no_unknown_keys(table, _STATE_KEYS, "key in [state]")
+    raw = table.get("path")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError("state.path must be a non-empty string")
+    chosen = Path(raw).expanduser()
+    # Relative to the config file, so the same file means the same state anywhere.
+    if not chosen.is_absolute() and config_file is not None:
+        chosen = config_file.parent / chosen
+    return chosen.absolute()
+
+
+def _bool(table: Mapping[str, Any], key: str, section: str) -> bool:
+    value = table.get(key, True)
+    if not isinstance(value, bool):
+        raise ConfigError(f"{section}.{key} must be true or false")
+    return value
+
+
+def _duration(value: object, label: str) -> float:
+    if not isinstance(value, str):
+        raise ConfigError(f"{label} must be a duration string like '1h'")
+    try:
+        return parse_duration(value)
+    except ValueError as exc:
+        raise ConfigError(f"{label}: {exc}") from None
 
 
 def _parse_sinks(raw: Mapping[str, Any]) -> dict[str, SinkConfig]:
@@ -215,7 +338,15 @@ def _parse_route(raw: object, index: int, sinks: Mapping[str, SinkConfig]) -> Ro
     proceed = table.get("continue", False)
     if not isinstance(proceed, bool):
         raise ConfigError(f"{label}.continue must be true or false")
-    return Route(match=_parse_match(table.get("match", {}), label), sinks=names, continue_=proceed)
+    window = None
+    if "dedupe_window" in table:
+        window = _duration(table["dedupe_window"], f"{label}.dedupe_window")
+    return Route(
+        match=_parse_match(table.get("match", {}), label),
+        sinks=names,
+        continue_=proceed,
+        dedupe_window=window,
+    )
 
 
 def _parse_match(raw: object, label: str) -> Match:

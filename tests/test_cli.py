@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import ClassVar
@@ -276,6 +277,7 @@ class TestSend:
             "status": "delivered",
             "delivered": True,
             "error": None,
+            "reason": None,
             "outcomes": [
                 {
                     "sink": "b",
@@ -386,7 +388,7 @@ class TestUsageErrors:
         assert code == cli.EXIT_OK
         assert "--source" in out
 
-    def test_suppressed_code_is_reserved(self) -> None:
+    def test_suppressed_code(self) -> None:
         assert cli.EXIT_SUPPRESSED == 3
 
 
@@ -570,3 +572,61 @@ class TestSecretSafety:
         assert TELEGRAM_CHAT not in out + err
         if command in ("send", "test"):
             assert result == code
+
+
+class TestSuppressed:
+    def test_duplicate_exits_3_with_the_reason(
+        self, capsys: pytest.CaptureFixture[str], cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        assert send(capsys, cfg, "--dedupe-key", "jt:disk")[0] == cli.EXIT_OK
+        code, out, _ = send(capsys, cfg, "--dedupe-key", "jt:disk")
+        assert code == cli.EXIT_SUPPRESSED
+        assert out.strip() == "suppressed: duplicate"
+        assert len(sinks["a"].sent) == 0  # route a needs the team=ops tag
+        assert len(sinks["b"].sent) == 1
+
+    def test_json_includes_the_reason(
+        self, capsys: pytest.CaptureFixture[str], cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        send(capsys, cfg, "--dedupe-key", "jt:disk")
+        code, out, _ = send(capsys, cfg, "--dedupe-key", "jt:disk", "--json")
+        assert code == cli.EXIT_SUPPRESSED
+        assert json.loads(out) == {
+            "status": "suppressed",
+            "delivered": False,
+            "error": None,
+            "reason": "duplicate",
+            "outcomes": [],
+        }
+
+    def test_no_dedupe_sends_again(
+        self, capsys: pytest.CaptureFixture[str], cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        send(capsys, cfg, "--dedupe-key", "jt:disk")
+        code, _, _ = send(capsys, cfg, "--dedupe-key", "jt:disk", "--no-dedupe")
+        assert code == cli.EXIT_OK
+        assert len(sinks["b"].sent) == 2
+
+    def test_rate_limited_exits_3(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+        sinks: dict[str, StubSink],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(time, "time", lambda: 1_000_020.0)  # no minute boundary mid-test
+        path = tmp_path / "limited.toml"
+        path.write_text(CONFIG + "\n[rate_limit]\nper_source_per_minute = 1\n")
+        assert send(capsys, str(path))[0] == cli.EXIT_OK
+        code, out, _ = send(capsys, str(path))
+        assert code == cli.EXIT_SUPPRESSED
+        assert out.strip() == "suppressed: rate_limited"
+
+    def test_test_command_ignores_dedupe_and_rate_limit(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, sinks: dict[str, StubSink]
+    ) -> None:
+        path = tmp_path / "limited.toml"
+        path.write_text(CONFIG + "\n[rate_limit]\nper_source_per_minute = 1\n")
+        for _ in range(3):
+            assert run(capsys, "test", "a", "--config", str(path))[0] == cli.EXIT_OK
+        assert len(sinks["a"].sent) == 3
