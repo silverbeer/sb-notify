@@ -84,6 +84,59 @@ dead webhook comes back as a `failed` result plus one log line on the
 `sb_notify` logger. Pass `strict=True` to raise instead, and
 `on_result=callback` to feed your own metrics.
 
+## CLI
+
+For shell scripts, launchd jobs and CI. Install it on a workstation with:
+
+```bash
+uv tool install git+https://github.com/silverbeer/sb-notify
+```
+
+```bash
+sb-notify send --source jt --kind jt.disk --level warn --title "Disk 91.5% used" \
+  --body "39 GB free" --link "Runbook=https://example.com/disk" --tag host=mini
+df -h | sb-notify send --source jt --title "Disk report" --body -   # body from stdin
+sb-notify send ... --json        # the NotifyResult as JSON
+sb-notify send ... --strict      # exit 1 unless every routed sink delivered
+
+sb-notify test slack-alerts      # a fixed test event to that one sink, ignoring routes
+sb-notify routes --source jt --level warn   # dry run: which sinks, and their env var names
+sb-notify check                  # config valid? each destination env var set? sink config ok?
+```
+
+Every command takes `--config PATH`; the default is the same as `notify()`'s.
+Output names sinks, types and environment variable *names*, never a
+destination, token or env value. `routes` never sends and never reads a
+destination.
+
+| Exit | Meaning |
+|---|---|
+| 0 | delivered to at least one sink (`routes`, `check`: no problem found) |
+| 1 | every sink failed (`test`: the sink failed) |
+| 2 | config or usage error: bad config, invalid event, bad `--link`/`--tag`, unknown sink for `test`; for `check`, a missing env var or sink config |
+| 3 | suppressed by dedupe (reserved; dedupe is not built yet) |
+| 4 | unrouted: no route matches the event |
+
+### Secrets on a workstation (1Password)
+
+Destinations and tokens live in the `agents` vault. Map each variable the
+config names to its 1Password field in an env file that holds references,
+not values:
+
+```bash
+# ~/.config/sb-notify/op.env
+SB_NOTIFY_SLACK_ALERTS_WEBHOOK=op://agents/sb-notify/slack-alerts-webhook
+TELEGRAM_BOT_TOKEN=op://agents/sb-notify/telegram-bot-token
+```
+
+`op run` resolves them into the environment of the one command it starts:
+
+```bash
+op run --env-file=$HOME/.config/sb-notify/op.env -- \
+  sb-notify send --source jt --level warn --title "Disk 91.5% used"
+op run --env-file=$HOME/.config/sb-notify/op.env -- sb-notify check
+```
+
 ## Development
 
 ```bash

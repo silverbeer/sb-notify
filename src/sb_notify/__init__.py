@@ -16,6 +16,8 @@ Direct send, for destinations the application owns::
 
 from __future__ import annotations
 
+import logging
+
 from sb_notify.config import Config, ConfigError, load_config
 from sb_notify.event import Event, Level
 from sb_notify.registry import get_sink
@@ -49,3 +51,8 @@ __all__ = [
 ]
 
 __version__ = "0.1.0"
+
+# Library convention: the host app decides where logs go. Without this, a
+# failed send with no logging configured hits Python's last-resort handler
+# and prints to stderr on top of whatever the caller (e.g. the CLI) shows.
+logging.getLogger("sb_notify").addHandler(logging.NullHandler())

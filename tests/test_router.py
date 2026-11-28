@@ -575,3 +575,38 @@ class TestLogging:
         for secret in (SLACK_URL, "slacksecret3", SECRET_B, SECRET_A):
             assert secret not in text
         assert "slack send failed: HTTP 500" in text
+
+
+class TestDeliverTo:
+    def test_sends_to_the_named_sink_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        a, b = StubSink(), StubSink()
+        stubs(monkeypatch, a=a, b=b)
+        event = Event(source="sb-notify", title="t")
+        result = router.deliver_to("b", event, config=config(a="SB_A", b="SB_B"))
+        assert result.status is NotifyStatus.DELIVERED
+        assert result.outcomes == (
+            SinkOutcome(sink="b", type="stub-b", delivered=True, attempts=1),
+        )
+        assert not a.sent
+        assert b.sent == [(SECRET_B, event)]
+
+    def test_retries_then_fails_without_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        a, fb = StubSink(retryable(), FINAL), StubSink()
+        stubs(monkeypatch, a=a, fb=fb)
+        sleeps = Sleeps()
+        result = router.deliver_to(
+            "a",
+            Event(source="s", title="t"),
+            config=config(fallback="fb", a="SB_A", fb="SB_FB"),
+            sleep=sleeps,
+        )
+        assert result.status is NotifyStatus.FAILED
+        assert result.outcomes[0].attempts == 2
+        assert sleeps == [0.5]
+        assert not fb.sent
+
+    def test_unknown_sink_raises_config_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stubs(monkeypatch, a=StubSink())
+        cfg = config(a="SB_A")
+        with pytest.raises(ConfigError, match="no sink named 'nosuch'"):
+            router.deliver_to("nosuch", Event(source="s", title="t"), config=cfg)
