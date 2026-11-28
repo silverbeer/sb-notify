@@ -42,15 +42,23 @@ def test_all_sinks_is_a_copy() -> None:
 
 def test_public_api() -> None:
     assert set(sb_notify.__all__) == {
+        "Config",
+        "ConfigError",
         "DeliveryError",
         "DeliveryResult",
         "Event",
         "InvalidDestinationError",
         "Level",
         "NotificationConfigError",
+        "NotifyError",
+        "NotifyResult",
+        "NotifyStatus",
+        "SinkOutcome",
         "UnsupportedPlatformError",
         "__version__",
         "get_sink",
+        "load_config",
+        "notify",
     }
     for name in sb_notify.__all__:
         assert hasattr(sb_notify, name)

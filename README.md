@@ -26,6 +26,52 @@ sb-notify send --source jt --kind jt.disk --level warn --title "Disk 91.5% used"
 - **Org-neutral.** No destinations or org names in code: everything specific
   lives in config and environment variables.
 
+## Usage
+
+Routing lives in a TOML file: an explicit path, else `$SB_NOTIFY_CONFIG`, else
+`~/.config/sb-notify/config.toml`. Destinations are secrets, so the config
+names only the environment variable that holds each one; it is read at send
+time and never logged.
+
+```toml
+[sinks.slack-alerts]
+type = "slack"
+destination_env = "SB_NOTIFY_SLACK_ALERTS_WEBHOOK"
+
+[sinks.slack-mt-invites]
+type = "slack"
+destination_env = "SB_NOTIFY_SLACK_MT_INVITES_WEBHOOK"
+
+[[routes]]                                 # first match wins...
+match = { kind = ["mt.invite_request"] }   # business events: route by kind
+sinks = ["slack-mt-invites"]
+
+[[routes]]
+match = { level = ["warn", "error", "critical"] }
+sinks = ["slack-alerts"]
+# continue = true                          # ...unless a route says continue
+```
+
+A route's `match` can test `kind`, `level` and `source` (lists) and `tags`
+(every pair must match); an empty `match` takes everything. An event no route
+matches is dropped, with a log line. `[defaults] fallback_sink = "<name>"`
+gets one try when every routed sink failed.
+
+```python
+from sb_notify import notify
+
+result = notify(source="jt", kind="jt.disk", level="warn", title="Disk 91.5% used")
+notify(source="mt-backend", kind="mt.invite_request", level="info", title="New invite request")
+
+result.status    # NotifyStatus.DELIVERED, FAILED or UNROUTED
+result.outcomes  # per sink: delivered, attempts, safe error text
+```
+
+`notify` also takes an `Event`. It never raises by default: a bad config or a
+dead webhook comes back as a `failed` result plus one log line on the
+`sb_notify` logger. Pass `strict=True` to raise instead, and
+`on_result=callback` to feed your own metrics.
+
 ## Development
 
 ```bash
