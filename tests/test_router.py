@@ -23,6 +23,9 @@ from sb_notify import (
     NotifyResult,
     NotifyStatus,
     SinkOutcome,
+    StateError,
+    StateStore,
+    SuppressReason,
     notify,
     registry,
     router,
@@ -30,6 +33,7 @@ from sb_notify import (
 from sb_notify.config import Match, Route, SinkConfig, parse_config
 from sb_notify.sinks.base import DeliveryError, DeliveryResult, NotificationConfigError, Sink
 from sb_notify.sinks.slack import SlackSink
+from sb_notify.state import STATE_ENV
 
 SECRET_A = "dest-secret-a"
 SECRET_B = "dest-secret-b"
@@ -343,7 +347,7 @@ class TestNeverRaise:
     def test_unexpected_internal_error_becomes_failed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def broken(*_args: object) -> NotifyResult:
+        def broken(*_args: object, **_kwargs: object) -> NotifyResult:
             raise KeyError(SECRET_A)
 
         monkeypatch.setattr(router, "_route", broken)
@@ -372,7 +376,7 @@ class TestStrict:
             notify(config=Config(), strict=True, source="jt", title="")
 
     def test_unexpected_error_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def broken(*_args: object) -> NotifyResult:
+        def broken(*_args: object, **_kwargs: object) -> NotifyResult:
             raise KeyError("x")
 
         monkeypatch.setattr(router, "_route", broken)
@@ -610,3 +614,268 @@ class TestDeliverTo:
         cfg = config(a="SB_A")
         with pytest.raises(ConfigError, match="no sink named 'nosuch'"):
             router.deliver_to("nosuch", Event(source="s", title="t"), config=cfg)
+
+
+class Clock:
+    """A wall clock the test moves by hand."""
+
+    def __init__(self, at: float = 1_000_020.0) -> None:  # the start of an epoch minute
+        self.at = at
+
+    def __call__(self) -> float:
+        return self.at
+
+
+def guarded(routes: list[dict[str, Any]] | None = None, **tables: dict[str, Any]) -> Config:
+    """One sink `a`; `tables` are [dedupe], [rate_limit], ... as dicts."""
+    data: dict[str, Any] = {
+        "sinks": {"a": {"type": "stub-a", "destination_env": "SB_A"}},
+        "routes": routes if routes is not None else [{"sinks": ["a"]}],
+        **tables,
+    }
+    return parse_config(data)
+
+
+class TestDedupe:
+    @pytest.fixture
+    def store(self) -> StateStore:
+        return StateStore.memory()
+
+    def go(self, cfg: Config, store: StateStore, clock: Clock, **fields: Any) -> NotifyResult:
+        return send(cfg, state=store, now=clock, **{"dedupe_key": "jt:disk", **fields})
+
+    def test_repeat_within_window_is_suppressed_and_counted(
+        self, monkeypatch: pytest.MonkeyPatch, store: StateStore
+    ) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        clock, cfg = Clock(), guarded()
+        assert self.go(cfg, store, clock).status is NotifyStatus.DELIVERED
+        clock.at += 3599
+        result = self.go(cfg, store, clock)
+        assert result == NotifyResult(NotifyStatus.SUPPRESSED, reason=SuppressReason.DUPLICATE)
+        assert not result.delivered
+        self.go(cfg, store, clock)
+        assert len(a.sent) == 1
+        entry = store.dedupe_entry("jt:disk")
+        assert entry is not None
+        assert entry.suppressed == 2
+
+    def test_after_the_window_it_is_sent_again(
+        self, monkeypatch: pytest.MonkeyPatch, store: StateStore
+    ) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        clock, cfg = Clock(), guarded(dedupe={"window": "15m"})
+        self.go(cfg, store, clock)
+        clock.at += 900
+        assert self.go(cfg, store, clock).status is NotifyStatus.DELIVERED
+        assert len(a.sent) == 2
+
+    def test_route_override(self, monkeypatch: pytest.MonkeyPatch, store: StateStore) -> None:
+        stubs(monkeypatch, a=StubSink())
+        clock = Clock()
+        cfg = guarded([{"sinks": ["a"], "dedupe_window": "6h"}])
+        self.go(cfg, store, clock)
+        clock.at += 5 * 3600
+        assert self.go(cfg, store, clock).reason is SuppressReason.DUPLICATE
+
+    def test_no_key_is_never_deduped(
+        self, monkeypatch: pytest.MonkeyPatch, store: StateStore
+    ) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        clock, cfg = Clock(), guarded()
+        for _ in range(3):
+            assert send(cfg, state=store, now=clock).status is NotifyStatus.DELIVERED
+        assert len(a.sent) == 3
+
+    def test_failed_send_is_not_recorded(
+        self, monkeypatch: pytest.MonkeyPatch, store: StateStore
+    ) -> None:
+        a = StubSink(FINAL)
+        stubs(monkeypatch, a=a)
+        clock, cfg = Clock(), guarded()
+        assert self.go(cfg, store, clock).status is NotifyStatus.FAILED
+        assert store.dedupe_entry("jt:disk") is None
+        assert self.go(cfg, store, clock).status is NotifyStatus.DELIVERED
+        assert len(a.sent) == 2
+
+    def test_disabled_in_config(self, monkeypatch: pytest.MonkeyPatch, store: StateStore) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        clock, cfg = Clock(), guarded(dedupe={"enabled": False})
+        self.go(cfg, store, clock)
+        self.go(cfg, store, clock)
+        assert len(a.sent) == 2
+        assert store.dedupe_entry("jt:disk") is None
+
+    def test_skipped_per_call(self, monkeypatch: pytest.MonkeyPatch, store: StateStore) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        clock, cfg = Clock(), guarded()
+        self.go(cfg, store, clock)
+        assert self.go(cfg, store, clock, dedupe=False).status is NotifyStatus.DELIVERED
+        assert len(a.sent) == 2
+
+    def test_unrouted_is_not_recorded(
+        self, monkeypatch: pytest.MonkeyPatch, store: StateStore
+    ) -> None:
+        stubs(monkeypatch, a=StubSink())
+        cfg = guarded([{"match": {"source": ["other"]}, "sinks": ["a"]}])
+        assert self.go(cfg, store, Clock()).status is NotifyStatus.UNROUTED
+        assert store.dedupe_entry("jt:disk") is None
+
+    def test_suppressed_does_not_raise_when_strict(
+        self, monkeypatch: pytest.MonkeyPatch, store: StateStore
+    ) -> None:
+        stubs(monkeypatch, a=StubSink())
+        clock, cfg = Clock(), guarded()
+        self.go(cfg, store, clock)
+        assert self.go(cfg, store, clock, strict=True).status is NotifyStatus.SUPPRESSED
+
+    def test_suppressed_is_logged_with_its_reason(
+        self, monkeypatch: pytest.MonkeyPatch, store: StateStore, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        stubs(monkeypatch, a=StubSink())
+        clock, cfg = Clock(), guarded()
+        self.go(cfg, store, clock)
+        caplog.set_level(logging.DEBUG, logger="sb_notify")
+        self.go(cfg, store, clock)
+        (record,) = caplog.records
+        assert record.levelno == logging.INFO
+        assert "outcome=suppressed" in record.getMessage()
+        assert "reason=duplicate" in record.getMessage()
+        assert record.sb_notify["reason"] == "duplicate"
+
+    def test_deliver_to_bypasses_dedupe_and_rate_limit(
+        self, monkeypatch: pytest.MonkeyPatch, store: StateStore
+    ) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        cfg = guarded(rate_limit={"per_source_per_minute": 1})
+        event = Event(source="jt", title="t", dedupe_key="jt:disk")
+        self.go(cfg, store, Clock())
+        for _ in range(3):
+            assert router.deliver_to("a", event, config=cfg).delivered
+        assert len(a.sent) == 4
+
+
+class TestRateLimit:
+    def test_over_the_cap_is_suppressed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        store, clock = StateStore.memory(), Clock()
+        cfg = guarded(rate_limit={"per_source_per_minute": 2})
+        statuses = [send(cfg, state=store, now=clock).status for _ in range(3)]
+        assert statuses[:2] == [NotifyStatus.DELIVERED] * 2
+        result = send(cfg, state=store, now=clock)
+        assert result == NotifyResult(NotifyStatus.SUPPRESSED, reason=SuppressReason.RATE_LIMITED)
+        assert len(a.sent) == 2
+
+    def test_next_minute_rolls_over(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stubs(monkeypatch, a=StubSink())
+        store, clock = StateStore.memory(), Clock()
+        cfg = guarded(rate_limit={"per_source_per_minute": 1})
+        send(cfg, state=store, now=clock)
+        clock.at += 59
+        assert send(cfg, state=store, now=clock).status is NotifyStatus.SUPPRESSED
+        clock.at += 1
+        assert send(cfg, state=store, now=clock).status is NotifyStatus.DELIVERED
+
+    def test_sources_are_isolated(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stubs(monkeypatch, a=StubSink())
+        store, clock = StateStore.memory(), Clock()
+        cfg = guarded(rate_limit={"per_source_per_minute": 1})
+        send(cfg, state=store, now=clock)
+        assert send(cfg, state=store, now=clock).status is NotifyStatus.SUPPRESSED
+        assert send(cfg, state=store, now=clock, source="cr").status is NotifyStatus.DELIVERED
+
+    def test_default_cap_is_20(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stubs(monkeypatch, a=StubSink())
+        store, clock = StateStore.memory(), Clock()
+        cfg = guarded()
+        statuses = [send(cfg, state=store, now=clock).status for _ in range(21)]
+        assert statuses.count(NotifyStatus.DELIVERED) == 20
+        assert statuses[-1] is NotifyStatus.SUPPRESSED
+
+    def test_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stubs(monkeypatch, a=StubSink())
+        store, clock = StateStore.memory(), Clock()
+        cfg = guarded(rate_limit={"per_source_per_minute": 1, "enabled": False})
+        for _ in range(3):
+            assert send(cfg, state=store, now=clock).delivered
+
+    def test_duplicates_do_not_use_up_the_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stubs(monkeypatch, a=StubSink())
+        store, clock = StateStore.memory(), Clock()
+        cfg = guarded(rate_limit={"per_source_per_minute": 2})
+        for _ in range(5):
+            send(cfg, state=store, now=clock, dedupe_key="k")
+        assert send(cfg, state=store, now=clock).status is NotifyStatus.DELIVERED
+
+
+class TestDefaultStore:
+    def test_uses_the_env_path_and_persists(
+        self, monkeypatch: pytest.MonkeyPatch, _state: Path
+    ) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        send(guarded(), dedupe_key="k")
+        assert _state.is_file()
+        router.clear_state_cache()
+        assert send(guarded(), dedupe_key="k").status is NotifyStatus.SUPPRESSED
+        assert len(a.sent) == 1
+
+    def test_config_path_when_env_unset(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        stubs(monkeypatch, a=StubSink())
+        monkeypatch.delenv(STATE_ENV)
+        path = tmp_path / "cfg-state.db"
+        send(guarded(state={"path": str(path)}), dedupe_key="k")
+        assert path.is_file()
+
+
+class TestFailOpen:
+    def blocked(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("")
+        monkeypatch.setenv(STATE_ENV, str(blocker / "state.db"))
+
+    def test_unopenable_store_sends_and_warns_once(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        self.blocked(tmp_path, monkeypatch)
+        caplog.set_level(logging.DEBUG, logger="sb_notify")
+        for _ in range(2):
+            assert send(guarded(), dedupe_key="k").status is NotifyStatus.DELIVERED
+        assert len(a.sent) == 2
+        warnings = [r for r in caplog.records if "state store" in r.getMessage()]
+        assert len(warnings) == 1
+        assert warnings[0].levelno == logging.WARNING
+        assert "dedupe and rate limit skipped" in warnings[0].getMessage()
+        assert "cannot create state dir" in warnings[0].getMessage()
+
+    def test_broken_store_mid_use_sends(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        store = StateStore.memory()
+        store.close()
+        assert send(guarded(), state=store, dedupe_key="k").delivered
+        assert len(a.sent) == 1
+
+    def test_record_failure_still_reports_delivered(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class NoRecord(StateStore):
+            def record_delivery(self, key: str, now: float) -> None:
+                raise StateError("state write failed (OperationalError)")
+
+        stubs(monkeypatch, a=StubSink())
+        store = NoRecord.memory()
+        caplog.set_level(logging.DEBUG, logger="sb_notify")
+        assert send(guarded(), state=store, dedupe_key="k").delivered
+        assert "state store memory unavailable" in caplog.text

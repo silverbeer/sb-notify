@@ -21,7 +21,14 @@ import logging
 from sb_notify.config import Config, ConfigError, load_config
 from sb_notify.event import Event, Level
 from sb_notify.registry import get_sink
-from sb_notify.router import NotifyError, NotifyResult, NotifyStatus, SinkOutcome, notify
+from sb_notify.router import (
+    NotifyError,
+    NotifyResult,
+    NotifyStatus,
+    SinkOutcome,
+    SuppressReason,
+    notify,
+)
 from sb_notify.sinks.base import (
     DeliveryError,
     DeliveryResult,
@@ -29,6 +36,7 @@ from sb_notify.sinks.base import (
     NotificationConfigError,
     UnsupportedPlatformError,
 )
+from sb_notify.state import StateError, StateStore
 
 __all__ = [
     "Config",
@@ -43,6 +51,9 @@ __all__ = [
     "NotifyResult",
     "NotifyStatus",
     "SinkOutcome",
+    "StateError",
+    "StateStore",
+    "SuppressReason",
     "UnsupportedPlatformError",
     "__version__",
     "get_sink",

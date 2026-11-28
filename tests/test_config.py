@@ -12,12 +12,15 @@ from sb_notify import Config, ConfigError, Event, Level, load_config
 from sb_notify.config import (
     CONFIG_ENV,
     DEFAULT_PATH,
+    DedupeConfig,
     DestinationError,
     Match,
+    RateLimitConfig,
     Route,
     SinkConfig,
     config_path,
     parse_config,
+    parse_duration,
 )
 
 GOOD = """
@@ -59,7 +62,7 @@ start = "22:00"
 window = "1h"
 
 [rate_limit]
-per_minute = 20
+per_source_per_minute = 20
 """
 
 
@@ -195,9 +198,8 @@ class TestValidation:
         with pytest.raises(ConfigError, match=r"routes\[2\]"):
             parse_config(data)
 
-    @pytest.mark.parametrize("table", ["quiet_hours", "dedupe", "rate_limit"])
-    def test_reserved_tables_are_accepted(self, table: str) -> None:
-        parse_config({table: {"anything": 1}})
+    def test_reserved_quiet_hours_table_is_accepted(self) -> None:
+        parse_config({"quiet_hours": {"anything": 1}})
 
 
 def _config(*routes: dict[str, Any]) -> Config:
@@ -288,3 +290,99 @@ class TestDestination:
     def test_load_does_not_read_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("ENV_a", raising=False)
         parse_config({"sinks": _sinks(a="slack")})
+
+
+class TestDuration:
+    @pytest.mark.parametrize(
+        ("text", "seconds"),
+        [("30s", 30), ("15m", 900), ("1h", 3600), ("1d", 86400), (" 6h ", 21600)],
+    )
+    def test_parses(self, text: str, seconds: float) -> None:
+        assert parse_duration(text) == seconds
+
+    @pytest.mark.parametrize("text", ["", "1", "h", "1w", "1.5h", "-1h", "1h30m", "1 hour"])
+    def test_rejects_malformed(self, text: str) -> None:
+        with pytest.raises(ValueError, match="is not a duration"):
+            parse_duration(text)
+
+    def test_rejects_zero(self) -> None:
+        with pytest.raises(ValueError, match="longer than zero"):
+            parse_duration("0m")
+
+
+class TestDedupeAndRateLimit:
+    def test_defaults(self) -> None:
+        config = parse_config({})
+        assert config.dedupe == DedupeConfig(enabled=True, window=3600.0)
+        assert config.rate_limit == RateLimitConfig(enabled=True, per_source_per_minute=20)
+        assert config.state_path is None
+
+    def test_tables_parse(self, tmp_path: Path) -> None:
+        text = (
+            '[dedupe]\nwindow = "30m"\nenabled = false\n\n'
+            "[rate_limit]\nper_source_per_minute = 5\nenabled = false\n\n"
+            '[state]\npath = "/var/sb-notify/state.db"\n'
+        )
+        config = load_config(_write(tmp_path, text))
+        assert config.dedupe == DedupeConfig(enabled=False, window=1800.0)
+        assert config.rate_limit == RateLimitConfig(enabled=False, per_source_per_minute=5)
+        assert config.state_path == Path("/var/sb-notify/state.db")
+
+    def test_relative_state_path_is_next_to_the_config(self, tmp_path: Path) -> None:
+        config = load_config(_write(tmp_path, '[state]\npath = "s/state.db"\n'))
+        assert config.state_path == (tmp_path / "s" / "state.db").absolute()
+
+    def test_home_in_state_path_is_expanded(self) -> None:
+        config = parse_config({"state": {"path": "~/x.db"}})
+        assert config.state_path == (Path.home() / "x.db")
+
+    def test_route_override_and_first_match_wins(self) -> None:
+        config = parse_config(
+            {
+                "sinks": _sinks(a="slack", b="slack"),
+                "dedupe": {"window": "2h"},
+                "routes": [
+                    {"match": {"source": ["jt"]}, "sinks": ["a"], "continue": True},
+                    {"match": {"source": ["jt"]}, "sinks": ["b"], "dedupe_window": "6h"},
+                    {"sinks": ["a"], "dedupe_window": "1m"},
+                ],
+            }
+        )
+        assert config.routes[1].dedupe_window == 21600.0
+        assert config.dedupe_window(_event()) == 21600.0
+        assert config.dedupe_window(_event(source="other")) == 60.0
+        assert parse_config({}).dedupe_window(_event()) == 3600.0
+
+    def test_no_override_uses_the_global_window(self) -> None:
+        config = parse_config(
+            {"sinks": _sinks(a="slack"), "dedupe": {"window": "5m"}, "routes": [{"sinks": ["a"]}]}
+        )
+        assert config.dedupe_window(_event()) == 300.0
+
+    @pytest.mark.parametrize(
+        ("data", "message"),
+        [
+            ({"dedupe": {"window": 3600}}, r"dedupe.window must be a duration string"),
+            ({"dedupe": {"window": "1w"}}, r"dedupe.window: '1w' is not a duration"),
+            ({"dedupe": {"window": "0s"}}, r"dedupe.window: '0s' must be longer than zero"),
+            ({"dedupe": {"enabled": "yes"}}, r"dedupe.enabled must be true or false"),
+            ({"dedupe": {"windw": "1h"}}, r"unknown key in \[dedupe\]: windw"),
+            ({"dedupe": "1h"}, r"\[dedupe\] must be a table"),
+            ({"rate_limit": {"per_source_per_minute": 0}}, "must be a positive integer"),
+            ({"rate_limit": {"per_source_per_minute": -3}}, "must be a positive integer"),
+            ({"rate_limit": {"per_source_per_minute": True}}, "must be a positive integer"),
+            ({"rate_limit": {"per_source_per_minute": "20"}}, "must be a positive integer"),
+            ({"rate_limit": {"enabled": 1}}, r"rate_limit.enabled must be true or false"),
+            ({"rate_limit": {"per_minute": 20}}, r"unknown key in \[rate_limit\]: per_minute"),
+            ({"state": {"path": ""}}, r"state.path must be a non-empty string"),
+            ({"state": {"path": 3}}, r"state.path must be a non-empty string"),
+            ({"state": {"dir": "/x"}}, r"unknown key in \[state\]: dir"),
+            (
+                {"sinks": _sinks(a="slack"), "routes": [{"sinks": ["a"], "dedupe_window": "x"}]},
+                r"routes\[1\].dedupe_window: 'x' is not a duration",
+            ),
+        ],
+    )
+    def test_errors(self, data: dict[str, Any], message: str) -> None:
+        with pytest.raises(ConfigError, match=message):
+            parse_config(data)

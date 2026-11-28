@@ -69,13 +69,39 @@ A route's `match` can test `kind`, `level` and `source` (lists) and `tags`
 matches is dropped, with a log line. `[defaults] fallback_sink = "<name>"`
 gets one try when every routed sink failed.
 
+Repeats and storms are suppressed before anything is sent:
+
+```toml
+[dedupe]
+window = "1h"                  # repeats of a dedupe_key within 1h are dropped (30s, 15m, 1h, 1d)
+
+[rate_limit]
+per_source_per_minute = 20     # per event source
+
+[state]                        # optional; $SB_NOTIFY_STATE wins over it
+path = "~/.local/state/sb-notify/state.db"
+
+[[routes]]
+match = { source = ["jt"] }
+sinks = ["slack-alerts"]
+dedupe_window = "6h"           # per-route override
+```
+
+Only events with a `dedupe_key` are deduped, and a key is recorded only once
+the event reached a sink, so a failed send never blocks its retry. Both
+checks keep their state in one SQLite file (`$SB_NOTIFY_STATE`, else
+`[state] path`, else `~/.local/state/sb-notify/state.db`), safe to share
+between processes. If that file can't be opened or written, events are sent
+anyway and one warning is logged.
+
 ```python
 from sb_notify import notify
 
 result = notify(source="jt", kind="jt.disk", level="warn", title="Disk 91.5% used")
 notify(source="mt-backend", kind="mt.invite_request", level="info", title="New invite request")
 
-result.status    # NotifyStatus.DELIVERED, FAILED or UNROUTED
+result.status    # NotifyStatus.DELIVERED, FAILED, UNROUTED or SUPPRESSED
+result.reason    # SuppressReason.DUPLICATE or RATE_LIMITED when suppressed
 result.outcomes  # per sink: delivered, attempts, safe error text
 ```
 
@@ -98,8 +124,10 @@ sb-notify send --source jt --kind jt.disk --level warn --title "Disk 91.5% used"
 df -h | sb-notify send --source jt --title "Disk report" --body -   # body from stdin
 sb-notify send ... --json        # the NotifyResult as JSON
 sb-notify send ... --strict      # exit 1 unless every routed sink delivered
+sb-notify send ... --dedupe-key jt:disk --no-dedupe   # skip dedupe for this one send
 
-sb-notify test slack-alerts      # a fixed test event to that one sink, ignoring routes
+sb-notify test slack-alerts      # a fixed test event to that one sink, ignoring routes,
+                                 # dedupe and rate limits
 sb-notify routes --source jt --level warn   # dry run: which sinks, and their env var names
 sb-notify check                  # config valid? each destination env var set? sink config ok?
 ```
@@ -114,7 +142,7 @@ destination.
 | 0 | delivered to at least one sink (`routes`, `check`: no problem found) |
 | 1 | every sink failed (`test`: the sink failed) |
 | 2 | config or usage error: bad config, invalid event, bad `--link`/`--tag`, unknown sink for `test`; for `check`, a missing env var or sink config |
-| 3 | suppressed by dedupe (reserved; dedupe is not built yet) |
+| 3 | suppressed: a duplicate `--dedupe-key`, or the source is over its rate limit (the reason is printed, and in `--json`) |
 | 4 | unrouted: no route matches the event |
 
 ### Secrets on a workstation (1Password)

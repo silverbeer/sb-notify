@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 import pytest
+
+from sb_notify import router
+from sb_notify.state import STATE_ENV, StateStore
 
 # Assembled so secret scanners don't read a test fixture as a real credential.
 SLACK_URL = "https://hooks.slack.com/" + "/".join(["services", "TEAM1", "BOT2", "slacksecret3"])
@@ -58,6 +62,28 @@ class Recorder:
     @property
     def last(self) -> httpx.Request:
         return self.requests[-1]
+
+
+@pytest.fixture(autouse=True)
+def _state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Every test gets its own state file, never ~/.local/state/sb-notify."""
+    path = tmp_path / "state" / "state.db"
+    monkeypatch.setenv(STATE_ENV, str(path))
+    router.clear_state_cache()
+    opened: list[StateStore] = []
+    real_open = StateStore._open
+
+    def tracked(self: StateStore, target: str) -> None:
+        opened.append(self)
+        real_open(self, target)
+
+    # Close every store a test opened, so none leaks a connection.
+    monkeypatch.setattr(StateStore, "_open", tracked)
+    yield path
+    router.clear_state_cache()
+    for store in opened:
+        if hasattr(store, "_conn"):
+            store.close()
 
 
 @pytest.fixture

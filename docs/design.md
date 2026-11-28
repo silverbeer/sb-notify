@@ -142,13 +142,36 @@ Tokens, webhook URLs and chat ids never appear in logs or exception text. This r
 - **Retry** per sink when the error is retryable, using `classify_failure`: up to 3 attempts, honouring `retry_after`, then exponential backoff capped at about 30 s total, so a CLI call stays bounded.
 - **Fallback:** if all routed sinks fail, try `fallback_sink` once.
 - **Never raise into the caller by default.** `notify()` returns a `NotifyResult` with per-sink outcomes. A broken alert path must never crash the job it reports on. Use `strict=True` to raise instead, which is useful in tests and in the CLI's `--strict` mode.
-- **CLI exit codes:** `0` delivered to at least one sink · `1` all failed · `2` config or usage error · `3` suppressed (dedupe) · `4` unrouted (no route matched).
+- **CLI exit codes:** `0` delivered to at least one sink · `1` all failed · `2` config or usage error · `3` suppressed (duplicate or rate-limited) · `4` unrouted (no route matched).
 
 ### Dedupe and rate limiting
 
-- `dedupe_key` + window (default 1 h, per route overridable) → suppress repeats. State lives in a SQLite file at `$SB_NOTIFY_STATE` (default `~/.local/state/sb-notify/state.db`).
+```toml
+[dedupe]
+window = "1h"                  # default 1h; durations are <n>s, <n>m, <n>h or <n>d
+# enabled = true
+
+[rate_limit]
+per_source_per_minute = 20     # default 20
+# enabled = true
+
+[state]
+path = "~/.local/state/sb-notify/state.db"   # optional; relative paths are next to the config
+
+[[routes]]
+match = { source = ["jt"] }
+sinks = ["slack-alerts"]
+dedupe_window = "6h"           # overrides [dedupe] window for events this route takes
+```
+
+- `dedupe_key` + window (default 1 h, per route overridable) → suppress repeats. Only events with a `dedupe_key` are deduped, and the key alone identifies a repeat. When several routes match (`continue = true`), the first matched route with a `dedupe_window` sets it; `[dedupe] enabled = false` turns dedupe off everywhere. A suppressed repeat sends nothing, comes back `SUPPRESSED` with reason `duplicate` (CLI exit `3`), and is counted against the key so a later digest can say "repeated N times". Repeats don't extend the window: it runs from the last delivery.
+- **A key is recorded only when the event reached at least one sink.** A send that failed everywhere must not suppress its own retry.
+- A per-source rate cap (default 20 a minute) stops an alert storm from a loop. Over the cap the result is `SUPPRESSED` with reason `rate_limited`. Windows are fixed 60 s windows aligned to the epoch minute, which is atomic and cheap but lets up to twice the cap through across a window boundary. Only routed events that pass dedupe count towards the cap.
+- `sb-notify test` / `deliver_to` bypass both; `sb-notify send --no-dedupe` / `notify(dedupe=False)` skips dedupe for one call.
+- **State** lives in one SQLite file. Its path is `$SB_NOTIFY_STATE`, else `[state] path`, else `~/.local/state/sb-notify/state.db` (env > config > default, so a pod's mount wins over a shared ConfigMap). The file uses WAL mode, a busy timeout and one short `BEGIN IMMEDIATE` transaction per check, so concurrent CLI runs and services share it safely. The schema is versioned with SQLite's `user_version`; later tables (the quiet-hours outbox) are added as new migration steps.
+- **Fail open.** If the state file can't be opened or written (bad path, full disk, locked past the busy timeout), the event is sent without dedupe or rate limiting, and one warning is logged per state path per process. A broken state store must never silence an alert.
+- Two processes sending the same new key at the same instant can both deliver: the check and the record are separate, because recording before the send would let a failed send suppress its retry.
 - In stateless pods, dedupe works per process only unless a PVC-backed path is mounted. That's acceptable for v1, and the limit is documented.
-- A per-source rate cap (default 20 a minute) stops an alert storm from a loop.
 
 ### Quiet hours (v1, decision 3)
 
