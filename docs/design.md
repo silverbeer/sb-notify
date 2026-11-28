@@ -142,7 +142,7 @@ Tokens, webhook URLs and chat ids never appear in logs or exception text. This r
 - **Retry** per sink when the error is retryable, using `classify_failure`: up to 3 attempts, honouring `retry_after`, then exponential backoff capped at about 30 s total, so a CLI call stays bounded.
 - **Fallback:** if all routed sinks fail, try `fallback_sink` once.
 - **Never raise into the caller by default.** `notify()` returns a `NotifyResult` with per-sink outcomes. A broken alert path must never crash the job it reports on. Use `strict=True` to raise instead, which is useful in tests and in the CLI's `--strict` mode.
-- **CLI exit codes:** `0` delivered to at least one sink · `1` all failed · `2` config error · `3` suppressed (dedupe).
+- **CLI exit codes:** `0` delivered to at least one sink · `1` all failed · `2` config or usage error · `3` suppressed (dedupe) · `4` unrouted (no route matched).
 
 ### Dedupe and rate limiting
 

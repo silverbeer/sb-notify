@@ -179,6 +179,31 @@ def notify(
     return result
 
 
+def deliver_to(
+    sink_name: str,
+    event: Event,
+    *,
+    config: Config | str | os.PathLike[str] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> NotifyResult:
+    """Send `event` to the one configured sink `sink_name`, ignoring routes.
+
+    For checking a sink end to end (`sb-notify test`). Same retries and safe
+    errors as `notify()`, but no fallback: the point is to test this sink.
+    Raises ConfigError if the config cannot be loaded or has no such sink;
+    a failed send comes back as a FAILED result.
+    """
+    started = time.monotonic()
+    loaded = _config(config)
+    if sink_name not in loaded.sinks:
+        raise ConfigError(f"no sink named {sink_name!r} in the config")
+    outcome = _deliver(loaded.sinks[sink_name], event, sleep, _Budget(MAX_RETRY_WAIT_SECONDS))
+    status = NotifyStatus.DELIVERED if outcome.delivered else NotifyStatus.FAILED
+    result = NotifyResult(status, (outcome,))
+    _log(result, _log_fields(event, {}), (sink_name,), started)
+    return result
+
+
 def _event(event: Event | None, event_fields: dict[str, Any]) -> Event:
     if event is None:
         return Event(**event_fields)
