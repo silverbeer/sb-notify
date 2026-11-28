@@ -34,7 +34,7 @@ sb-notify send --source jt --level warn --title "Disk 91.5% used" --dedupe-key j
 - **Interactive bots.** Slack MOTW approval buttons, the gatekeeper approve/reject flow, po-chat and todo's Telegram bot read replies. Their *inbound* handling stays as it is. Any outbound-only message they send moves to sb-notify.
 - **Per-tenant product routing.** Which club gets which message stays in missing-table's dispatcher, and so does push (FCM, APNs, web push). MT delivers its chat messages through sb-notify's direct-send layer.
 - **Replacing Grafana alerting.** Metric and log alerts stay in Grafana (`sb-observability`). sb-notify is for events code already knows about.
-- **Guaranteed delivery or a message queue.** v1 is best effort with retries. No broker, no outbox.
+- **Guaranteed delivery or a message queue.** v1 is best effort with retries. No broker. The only queue is the quiet-hours outbox, which holds events for one night (see "Quiet hours").
 
 ## What exists to build on
 
@@ -142,7 +142,7 @@ Tokens, webhook URLs and chat ids never appear in logs or exception text. This r
 - **Retry** per sink when the error is retryable, using `classify_failure`: up to 3 attempts, honouring `retry_after`, then exponential backoff capped at about 30 s total, so a CLI call stays bounded.
 - **Fallback:** if all routed sinks fail, try `fallback_sink` once.
 - **Never raise into the caller by default.** `notify()` returns a `NotifyResult` with per-sink outcomes. A broken alert path must never crash the job it reports on. Use `strict=True` to raise instead, which is useful in tests and in the CLI's `--strict` mode.
-- **CLI exit codes:** `0` delivered to at least one sink · `1` all failed · `2` config or usage error · `3` suppressed (duplicate or rate-limited) · `4` unrouted (no route matched).
+- **CLI exit codes:** `0` delivered to at least one sink, or held for quiet hours · `1` all failed · `2` config or usage error · `3` suppressed (duplicate or rate-limited) · `4` unrouted (no route matched).
 
 ### Dedupe and rate limiting
 
@@ -168,22 +168,46 @@ dedupe_window = "6h"           # overrides [dedupe] window for events this route
 - **A key is recorded only when the event reached at least one sink.** A send that failed everywhere must not suppress its own retry.
 - A per-source rate cap (default 20 a minute) stops an alert storm from a loop. Over the cap the result is `SUPPRESSED` with reason `rate_limited`. Windows are fixed 60 s windows aligned to the epoch minute, which is atomic and cheap but lets up to twice the cap through across a window boundary. Only routed events that pass dedupe count towards the cap.
 - `sb-notify test` / `deliver_to` bypass both; `sb-notify send --no-dedupe` / `notify(dedupe=False)` skips dedupe for one call.
-- **State** lives in one SQLite file. Its path is `$SB_NOTIFY_STATE`, else `[state] path`, else `~/.local/state/sb-notify/state.db` (env > config > default, so a pod's mount wins over a shared ConfigMap). The file uses WAL mode, a busy timeout and one short `BEGIN IMMEDIATE` transaction per check, so concurrent CLI runs and services share it safely. The schema is versioned with SQLite's `user_version`; later tables (the quiet-hours outbox) are added as new migration steps.
+- **State** lives in one SQLite file. Its path is `$SB_NOTIFY_STATE`, else `[state] path`, else `~/.local/state/sb-notify/state.db` (env > config > default, so a pod's mount wins over a shared ConfigMap). The file uses WAL mode, a busy timeout and one short `BEGIN IMMEDIATE` transaction per check, so concurrent CLI runs and services share it safely. The schema is versioned with SQLite's `user_version`; later tables are added as new migration steps (v2 added the quiet-hours outbox).
 - **Fail open.** If the state file can't be opened or written (bad path, full disk, locked past the busy timeout), the event is sent without dedupe or rate limiting, and one warning is logged per state path per process. A broken state store must never silence an alert.
 - Two processes sending the same new key at the same instant can both deliver: the check and the record are separate, because recording before the send would let a failed send suppress its retry.
 - In stateless pods, dedupe works per process only unless a PVC-backed path is mounted. That's acceptable for v1, and the limit is documented.
+- **Pruning.** Nothing else deletes dedupe or rate rows, so every flush (see "Quiet hours") deletes dedupe keys last sent more than twice the longest configured dedupe window ago (`[dedupe] window` or any route's `dedupe_window`), with a floor of 7 days, and rate-limit windows older than one hour. A key that old can never suppress anything again. Schedule `sb-notify flush` even without quiet hours if you want the file kept small.
 
 ### Quiet hours (v1, decision 3)
 
-MT has no 24x7 support yet, so **no event of any level is delivered during quiet hours**, `critical` included.
+MT has no 24x7 support yet, so **no routed event of any level is delivered during quiet hours**, `critical` included.
 
-- **Hold:** inside the window, routed events are written to a durable outbox in the state store instead of being sent. `NotifyResult` reports them as `held`, and the CLI exits `0`.
-- **Flush:** at window end, held events go out as **one digest per sink**, grouped by source, worst level first, with counts for deduped repeats. Two flush triggers, both safe to run concurrently because the outbox rows are claimed atomically:
-  - `sb-notify flush`, scheduled at `end` (launchd on workstations, a CronJob in k8s);
-  - any `notify()` call made after the window ends flushes before it sends.
-- **Durability:** the outbox must survive restarts, so quiet hours require a persistent state path. Workstations use the default SQLite file. In k8s, mount a small PVC at `$SB_NOTIFY_STATE`. If the state isn't persistent, held events are lost on restart and a warning is logged at startup.
-- **Direct-send layer:** not affected. An app's product messages (for example an MT club's Discord post) are the app's own business, and the app decides whether to send them at night.
-- **Escape hatch:** `--ignore-quiet-hours` / `ignore_quiet_hours=True` per call, for things like an explicit manual test. Never the default.
+```toml
+[quiet_hours]
+start = "22:00"                 # "HH:MM", 24-hour; end before start crosses midnight
+end = "07:00"
+timezone = "America/New_York"   # IANA name, the default; checked at load time
+levels = ["info", "warn", "error", "critical"]   # the default: every level
+digest = true                   # the default; false sends held events one by one
+# enabled = true                # false keeps the table but holds nothing
+```
+
+Bad times, `start == end`, an unknown time zone or level, and unknown keys are config errors at load time.
+
+- **The window is wall-clock time in `timezone`.** An instant is inside when its local time is in `[start, end)`. This is DST-correct by construction: the window always opens and closes at the configured local times, so it is 8 hours on the spring-forward night and 10 hours on the fall-back night (for 22:00 to 07:00 in New York). An `end` inside the spring-forward gap ends the window at the first instant after the gap.
+- **Hold.** `notify()` runs its usual checks first (unrouted, dedupe, rate limit). If the event passes them, the clock is inside the window and its level is in `levels`, nothing is sent. Instead one outbox row per routed sink is written in one transaction. The row holds the event as JSON, the sink name, `held_at`, and copies of source, level, kind and dedupe key. It never holds a destination, because destinations are read from the environment at send time. The result is `HELD` with `held_until` (`07:00 America/New_York`), and the CLI prints `held until 07:00 America/New_York` and exits `0`. The fallback sink isn't involved in holding: it only gets a turn when a send fails.
+- **Dedupe while held.** A held event's `dedupe_key` is recorded when the event is held, as if it had been delivered. Its repeats overnight are therefore `SUPPRESSED` (`duplicate`), not queued again, so an alert firing every five minutes all night leaves one outbox row per sink per dedupe window (about nine with the 1 h default), not a hundred, and the digest shows them as one line. Each suppressed repeat also increments a `repeats` counter on the newest held row for that key, and the digest shows it as `×N`. The count comes from the outbox, not from `dedupe.suppressed`, because that counter resets whenever a new dedupe window starts: an alert that keeps firing past its 1 h window is held again, and the digest merges those rows and their repeats into one line. One consequence is that a key held at 06:55 still suppresses a repeat at 07:10 (1 h window), because the morning digest already reported it.
+- **Flush.** `sb_notify.flush()` / `sb-notify flush` does nothing while the window is active. Outside it, a flush:
+  1. claims every unclaimed row in one `BEGIN IMMEDIATE` transaction (`UPDATE outbox SET claimed_by = <token>, claimed_at = now WHERE claimed_by IS NULL OR claimed_at <= now − 10 min`). Concurrent flushers, whether processes or threads, get disjoint sets, so no row is sent twice. A claim older than 10 minutes belongs to a flusher that died, and anyone may take it.
+  2. groups the claimed rows by sink and sends each sink **one digest**. The digest is an `Event` (source `sb-notify`, kind `sb_notify.digest`, level = worst held level, title `Overnight digest: N events (22:00–07:00 America/New_York)`), so the sink formats and escapes it like any other event. Its body is grouped by source, with sources ordered by worst level and events within a source worst level first, one line each: level marker, title, `(kind)` and `×N` for merged repeats. If the formatted digest would exceed the sink's `message_limit`, trailing lines are replaced by `+M more`.
+  3. sends with the router's retry rules (3 attempts, `retry_after`, backoff, one 30 s budget per flush). No fallback.
+  4. **on success deletes the rows; on failure releases the claim** and keeps them, so a later flush retries. A sink removed from the config since the hold keeps its rows and fails the flush loudly. Nothing is dropped silently.
+  5. prunes old dedupe and rate rows (see "Dedupe and rate limiting").
+
+  With `digest = false` each held event is sent on its own, in the order held. A sink's first failure stops that sink, and its remaining rows wait for the next flush.
+- **Triggers.** Both triggers are safe to run together because claims are atomic:
+  - `sb-notify flush`, scheduled at `end` (launchd on workstations, a CronJob in k8s). Exit `0` when there was nothing to do (or the window is still active), or when every sink delivered. Exit `1` if any sink failed or the state store is unusable. Exit `2` for a config error.
+  - any `notify()` made outside the window (when `[quiet_hours]` is configured) first checks the outbox, a cheap `COUNT(*)`, and flushes if it holds anything. That flush has its own retry budget. Its failure, or an exception inside it, is logged and never changes the caller's result.
+- **Delivery is at least once per digest.** If a digest is sent but the rows can't then be deleted (the store broke mid-flush), the claim goes stale and the digest is sent again 10 minutes later. Sending a duplicate is preferred to losing the digest.
+- **Escape hatch:** `notify(..., ignore_quiet_hours=True)` / `sb-notify send --ignore-quiet-hours` sends now. It is never the default. `deliver_to` / `sb-notify test` always send now: testing a sink is a deliberate act. The direct-send layer (`get_sink(...).send`) is not affected by design, because an app's product messages are the app's own business.
+- **Store unavailable: send anyway (the one exception to "nothing wakes anyone").** If the outbox can't be written (the state file can't be opened, the disk is full, the lock is held past the busy timeout), a held event can't be kept. That leaves two choices: drop it silently, or send it now and risk waking someone. **sb-notify sends it**, to the routed sinks with the usual fallback, and logs a `WARNING` per event: `quiet hours could not be honoured (state store unavailable)`. The reasoning is the same as for failing open on dedupe: a broken state store must never silence an alert, and a lost alert is worse than an alert at 03:00. `sb-notify check` reports this state and exits `2` when quiet hours are on, so it shows up before the night does.
+- **Durability:** the outbox must survive restarts, so quiet hours need a persistent state path. Workstations use the default SQLite file. In k8s, mount a small PVC at `$SB_NOTIFY_STATE`, shared by the CronJob that flushes, or held events die with the pod. A memory store (`StateStore.memory()`) still holds events, but they are lost when the process exits, and a warning is logged once per process on first use. sb-notify can't tell an ephemeral pod disk from a real one, so that case is caught only by documentation and `check`.
 
 ### Observability
 

@@ -100,10 +100,110 @@ from sb_notify import notify
 result = notify(source="jt", kind="jt.disk", level="warn", title="Disk 91.5% used")
 notify(source="mt-backend", kind="mt.invite_request", level="info", title="New invite request")
 
-result.status    # NotifyStatus.DELIVERED, FAILED, UNROUTED or SUPPRESSED
+result.status    # NotifyStatus.DELIVERED, FAILED, UNROUTED, SUPPRESSED or HELD
 result.reason    # SuppressReason.DUPLICATE or RATE_LIMITED when suppressed
+result.held_until  # "07:00 America/New_York" when held for quiet hours
 result.outcomes  # per sink: delivered, attempts, safe error text
 ```
+
+### Quiet hours
+
+Nothing routed is delivered at night, `critical` included. Inside the window,
+events are held in the state file's outbox and sent as **one digest per sink**
+when it ends:
+
+```toml
+[quiet_hours]
+start = "22:00"                 # 24-hour "HH:MM"; may cross midnight
+end = "07:00"
+timezone = "America/New_York"   # IANA name (default); DST handled
+levels = ["info", "warn", "error", "critical"]   # default: all
+digest = true                   # default; false sends held events one by one
+# enabled = false               # keep the table, hold nothing
+```
+
+- A held event comes back `HELD` (CLI: `held until 07:00 America/New_York`,
+  exit 0). Its `dedupe_key` is recorded right away, so repeats overnight are
+  suppressed and show up in the digest as a repeat count instead of being
+  queued.
+- The digest is grouped by source, worst level first, one line per event, and
+  cut to the platform's message limit with a `+M more` line.
+- Held events go out at the first `sb-notify flush` or `notify()` call after
+  the window, whichever comes first. Claims are atomic, so the two never
+  double-send. A sink that fails keeps its events for the next flush.
+- `notify(..., ignore_quiet_hours=True)` / `send --ignore-quiet-hours` sends
+  now; `sb-notify test` always does.
+- **If the state file is unusable, held events are sent anyway**, with a
+  warning per event: a lost alert is worse than a woken human. `sb-notify
+  check` flags this (exit 2).
+- The window is checked against the time zone database. sb-notify depends on
+  the `tzdata` package, which `zoneinfo` falls back to when the system has no
+  `/usr/share/zoneinfo` (slim containers), so the config loads everywhere.
+
+Schedule `sb-notify flush` at `end`, so the digest arrives even if nothing
+else calls `notify()` that morning. It also prunes old dedupe and rate-limit
+rows. On a workstation, with launchd (local time):
+
+```xml
+<!-- ~/Library/LaunchAgents/com.example.sb-notify-flush.plist -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.sb-notify-flush</string>
+  <key>ProgramArguments</key><array>
+    <string>/opt/homebrew/bin/op</string><string>run</string>
+    <string>--env-file=/Users/me/.config/sb-notify/op.env</string><string>--</string>
+    <string>/Users/me/.local/bin/sb-notify</string><string>flush</string>
+  </array>
+  <key>StartCalendarInterval</key><dict>
+    <key>Hour</key><integer>7</integer><key>Minute</key><integer>0</integer>
+  </dict>
+</dict></plist>
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.sb-notify-flush.plist
+```
+
+In Kubernetes, a CronJob in the window's time zone, sharing a PVC-backed state
+file with the services that send:
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sb-notify-flush
+spec:
+  schedule: "0 7 * * *"
+  timeZone: America/New_York
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: flush
+              image: <an image with sb-notify installed>
+              args: ["sb-notify", "flush"]
+              env:
+                - { name: SB_NOTIFY_CONFIG, value: /etc/sb-notify/config.toml }
+                - { name: SB_NOTIFY_STATE, value: /var/lib/sb-notify/state.db }
+              envFrom:
+                - secretRef: { name: sb-notify }    # destinations, from ExternalSecret
+              volumeMounts:
+                - { name: config, mountPath: /etc/sb-notify }
+                - { name: state, mountPath: /var/lib/sb-notify }
+          volumes:
+            - name: config
+              configMap: { name: sb-notify }
+            - name: state
+              persistentVolumeClaim: { claimName: sb-notify-state }
+```
+
+**Quiet hours need a persistent state file.** In a pod without a PVC at
+`$SB_NOTIFY_STATE`, the outbox lives on the container's disk and held events
+are lost when the pod restarts. The CronJob must mount the *same* volume as
+the senders. On a single-node cluster a `ReadWriteOnce` PVC is enough. SQLite
+over a network filesystem is not supported.
 
 `notify` also takes an `Event`. It never raises by default: a bad config or a
 dead webhook comes back as a `failed` result plus one log line on the
@@ -129,19 +229,23 @@ sb-notify send ... --dedupe-key jt:disk --no-dedupe   # skip dedupe for this one
 sb-notify test slack-alerts      # a fixed test event to that one sink, ignoring routes,
                                  # dedupe and rate limits
 sb-notify routes --source jt --level warn   # dry run: which sinks, and their env var names
-sb-notify check                  # config valid? each destination env var set? sink config ok?
+sb-notify check                  # config valid? env vars set? sink config ok? quiet hours?
+                                 # state file usable?
+sb-notify send ... --ignore-quiet-hours   # send now, even inside quiet hours
+sb-notify flush                  # send what quiet hours held (schedule it at `end`)
 ```
 
 Every command takes `--config PATH`; the default is the same as `notify()`'s.
 Output names sinks, types and environment variable *names*, never a
 destination, token or env value. `routes` never sends and never reads a
-destination.
+destination; with `[quiet_hours]` it also says whether the event would be held
+right now.
 
 | Exit | Meaning |
 |---|---|
-| 0 | delivered to at least one sink (`routes`, `check`: no problem found) |
-| 1 | every sink failed (`test`: the sink failed) |
-| 2 | config or usage error: bad config, invalid event, bad `--link`/`--tag`, unknown sink for `test`; for `check`, a missing env var or sink config |
+| 0 | delivered to at least one sink, or held for quiet hours (`routes`, `check`: no problem found; `flush`: nothing to do, or every sink delivered) |
+| 1 | every sink failed (`test`: the sink failed; `flush`: any sink failed, or the state file is unusable) |
+| 2 | config or usage error: bad config, invalid event, bad `--link`/`--tag`, unknown sink for `test`; for `check`, a missing env var or sink config, or quiet hours on with an unusable state file |
 | 3 | suppressed: a duplicate `--dedupe-key`, or the source is over its rate limit (the reason is printed, and in `--json`) |
 | 4 | unrouted: no route matches the event |
 

@@ -57,6 +57,7 @@ fallback_sink = "tg-me"
 
 [quiet_hours]
 start = "22:00"
+end = "07:00"
 
 [dedupe]
 window = "1h"
@@ -198,8 +199,9 @@ class TestValidation:
         with pytest.raises(ConfigError, match=r"routes\[2\]"):
             parse_config(data)
 
-    def test_reserved_quiet_hours_table_is_accepted(self) -> None:
-        parse_config({"quiet_hours": {"anything": 1}})
+    def test_unknown_quiet_hours_key_is_rejected(self) -> None:
+        with pytest.raises(ConfigError, match=r"unknown key in \[quiet_hours\]: anything"):
+            parse_config({"quiet_hours": {"start": "22:00", "end": "07:00", "anything": 1}})
 
 
 def _config(*routes: dict[str, Any]) -> Config:

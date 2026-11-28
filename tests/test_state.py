@@ -44,11 +44,11 @@ class TestOpen:
         assert path.is_file()
         assert store.path == path
         assert store.persistent
-        assert store.version == SCHEMA_VERSION == 1
+        assert store.version == SCHEMA_VERSION == 2
         conn = sqlite3.connect(path)
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert {"dedupe", "rate_limit"} <= tables
+        assert {"dedupe", "rate_limit", "outbox"} <= tables
         conn.close()
         store.close()
 
@@ -96,13 +96,13 @@ class TestMigrations:
         old = StateStore(path)
         old.record_delivery("jt:disk", NOW)
         old.close()
-        step = ("CREATE TABLE outbox (id INTEGER PRIMARY KEY, body TEXT)",)
+        step = ("CREATE TABLE later (id INTEGER PRIMARY KEY, body TEXT)",)
         monkeypatch.setattr(state, "MIGRATIONS", (*state.MIGRATIONS, step))
-        monkeypatch.setattr(state, "SCHEMA_VERSION", 2)
+        monkeypatch.setattr(state, "SCHEMA_VERSION", 3)
         new = StateStore(path)
-        assert new.version == 2
+        assert new.version == 3
         with new.transaction() as conn:
-            conn.execute("INSERT INTO outbox (body) VALUES ('x')")
+            conn.execute("INSERT INTO later (body) VALUES ('x')")
         assert new.dedupe_entry("jt:disk") is not None
         new.close()
 
@@ -113,11 +113,11 @@ class TestMigrations:
         StateStore(path).close()
         step = ("CREATE TABLE ok_table (id INTEGER)", "NOT SQL")
         monkeypatch.setattr(state, "MIGRATIONS", (*state.MIGRATIONS, step))
-        monkeypatch.setattr(state, "SCHEMA_VERSION", 2)
+        monkeypatch.setattr(state, "SCHEMA_VERSION", 3)
         with pytest.raises(StateError):
             StateStore(path)
         conn = sqlite3.connect(path)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
         assert "ok_table" not in names
         conn.close()

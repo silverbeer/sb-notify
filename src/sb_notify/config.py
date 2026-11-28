@@ -24,6 +24,11 @@ loaded, so a typo fails at startup rather than when an alert finally fires:
     [state]
     path = "~/.local/state/sb-notify/state.db"   # $SB_NOTIFY_STATE wins
 
+    [quiet_hours]               # routed events are held, then sent as a digest
+    start = "22:00"             # wall-clock times in `timezone`; may cross midnight
+    end = "07:00"
+    timezone = "America/New_York"
+
 Destinations are secrets, so the config names only the environment variable
 holding each one. The variable is read at send time (`SinkConfig.destination`),
 never here, and its value is never part of an error message.
@@ -31,9 +36,11 @@ never here, and its value is never part of an error message.
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import re
 import tomllib
+import zoneinfo
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,10 +53,8 @@ from sb_notify.event import KIND_PATTERN, Event, Level
 CONFIG_ENV = "SB_NOTIFY_CONFIG"
 DEFAULT_PATH = Path("~/.config/sb-notify/config.toml")
 
-# Reserved for the quiet-hours ticket: accepted, unread.
-RESERVED_TABLES = frozenset({"quiet_hours"})
-_TOP_LEVEL = (
-    frozenset({"sinks", "routes", "defaults", "dedupe", "rate_limit", "state"}) | RESERVED_TABLES
+_TOP_LEVEL = frozenset(
+    {"sinks", "routes", "defaults", "dedupe", "rate_limit", "state", "quiet_hours"}
 )
 _SINK_KEYS = frozenset({"type", "destination_env"})
 _ROUTE_KEYS = frozenset({"match", "sinks", "continue", "dedupe_window"})
@@ -59,10 +64,13 @@ _DEFAULTS_KEYS = frozenset({"fallback_sink"})
 _DEDUPE_KEYS = frozenset({"enabled", "window"})
 _RATE_LIMIT_KEYS = frozenset({"enabled", "per_source_per_minute"})
 _STATE_KEYS = frozenset({"path"})
+_QUIET_KEYS = frozenset({"enabled", "start", "end", "timezone", "levels", "digest"})
 
 DEFAULT_DEDUPE_WINDOW = 3600.0
 DEFAULT_PER_SOURCE_PER_MINUTE = 20
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+DEFAULT_QUIET_TIMEZONE = "America/New_York"
+_CLOCK_TIME = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 
 
 class ConfigError(ValueError):
@@ -147,6 +155,54 @@ class RateLimitConfig:
 
 
 @dataclass(frozen=True)
+class QuietHoursConfig:
+    """Hold routed events of `levels` from `start` to `end`, wall clock in `timezone`.
+
+    `end` before `start` means the window crosses midnight (22:00 to 07:00).
+    Membership is decided on the local wall clock, so the window follows DST:
+    it is an hour shorter on the spring-forward night and an hour longer on
+    the fall-back night, and always opens and closes at the configured times.
+    """
+
+    start: dt.time
+    end: dt.time
+    timezone: str = DEFAULT_QUIET_TIMEZONE
+    levels: frozenset[Level] = frozenset(Level)
+    # True: held events go out as one digest per sink; False: one by one.
+    digest: bool = True
+    enabled: bool = True
+
+    @property
+    def zone(self) -> zoneinfo.ZoneInfo:
+        return zoneinfo.ZoneInfo(self.timezone)
+
+    def contains(self, at: float) -> bool:
+        """True if epoch second `at` is inside the window (ignores `enabled`)."""
+        local = dt.datetime.fromtimestamp(at, self.zone).time().replace(tzinfo=None)
+        if self.start < self.end:
+            return self.start <= local < self.end
+        return local >= self.start or local < self.end
+
+    def active(self, at: float) -> bool:
+        """True if quiet hours are on and `at` is inside the window."""
+        return self.enabled and self.contains(at)
+
+    def holds(self, level: Level, at: float) -> bool:
+        """True if an event of `level` sent at `at` must be held."""
+        return level in self.levels and self.active(at)
+
+    @property
+    def until(self) -> str:
+        """When the window ends, for messages: `07:00 America/New_York`."""
+        return f"{self.end:%H:%M} {self.timezone}"
+
+    @property
+    def window(self) -> str:
+        """The window, for messages: `22:00-07:00 America/New_York`, en dash."""
+        return f"{self.start:%H:%M}\u2013{self.end:%H:%M} {self.timezone}"
+
+
+@dataclass(frozen=True)
 class Config:
     sinks: Mapping[str, SinkConfig] = field(default_factory=dict, hash=False)
     routes: tuple[Route, ...] = ()
@@ -157,6 +213,8 @@ class Config:
     rate_limit: RateLimitConfig = RateLimitConfig()
     # `[state] path`; `$SB_NOTIFY_STATE` still wins (`state.state_path`).
     state_path: Path | None = None
+    # `[quiet_hours]`; None when the table is absent.
+    quiet_hours: QuietHoursConfig | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "sinks", MappingProxyType(dict(self.sinks)))
@@ -189,6 +247,11 @@ class Config:
             if route.dedupe_window is not None:
                 return route.dedupe_window
         return self.dedupe.window
+
+    def max_dedupe_window(self) -> float:
+        """The longest dedupe window any event can get: `[dedupe]` or a route's."""
+        windows = [r.dedupe_window for r in self.routes if r.dedupe_window is not None]
+        return max([self.dedupe.window, *windows])
 
 
 def parse_duration(value: str) -> float:
@@ -255,6 +318,7 @@ def _parse(data: Mapping[str, Any], path: Path | None) -> Config:
         dedupe=_parse_dedupe(_table(data.get("dedupe", {}), "[dedupe]")),
         rate_limit=_parse_rate_limit(_table(data.get("rate_limit", {}), "[rate_limit]")),
         state_path=_parse_state(_table(data.get("state", {}), "[state]"), path),
+        quiet_hours=_parse_quiet_hours(data.get("quiet_hours")),
     )
 
 
@@ -288,6 +352,56 @@ def _parse_state(table: Mapping[str, Any], config_file: Path | None) -> Path | N
     if not chosen.is_absolute() and config_file is not None:
         chosen = config_file.parent / chosen
     return chosen.absolute()
+
+
+def _parse_quiet_hours(raw: object) -> QuietHoursConfig | None:
+    if raw is None:
+        return None
+    table = _table(raw, "[quiet_hours]")
+    _no_unknown_keys(table, _QUIET_KEYS, "key in [quiet_hours]")
+    for key in ("start", "end"):
+        if key not in table:
+            raise ConfigError(f"quiet_hours.{key} is required (e.g. '22:00')")
+    start = _clock_time(table["start"], "quiet_hours.start")
+    end = _clock_time(table["end"], "quiet_hours.end")
+    if start == end:
+        raise ConfigError("quiet_hours.start and quiet_hours.end must differ")
+    zone = table.get("timezone", DEFAULT_QUIET_TIMEZONE)
+    if not isinstance(zone, str) or not zone.strip():
+        raise ConfigError("quiet_hours.timezone must be an IANA time zone name")
+    try:
+        zoneinfo.ZoneInfo(zone)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+        raise ConfigError(
+            f"quiet_hours.timezone {zone!r} is not a known IANA time zone"
+            " (e.g. 'America/New_York')"
+        ) from None
+    levels = frozenset(Level)
+    if "levels" in table:
+        names = _strings(table["levels"], "quiet_hours.levels")
+        valid = {level.value for level in Level}
+        for name in names:
+            if name not in valid:
+                raise ConfigError(
+                    f"quiet_hours.levels {name!r} is not a level"
+                    f" (one of: {', '.join(level.value for level in Level)})"
+                )
+        levels = frozenset(Level(name) for name in names)
+    return QuietHoursConfig(
+        start=start,
+        end=end,
+        timezone=zone,
+        levels=levels,
+        digest=_bool(table, "digest", "quiet_hours"),
+        enabled=_bool(table, "enabled", "quiet_hours"),
+    )
+
+
+def _clock_time(value: object, label: str) -> dt.time:
+    match = _CLOCK_TIME.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ConfigError(f"{label} must be a 24-hour time like '22:00', got {value!r}")
+    return dt.time(int(match.group(1)), int(match.group(2)))
 
 
 def _bool(table: Mapping[str, Any], key: str, section: str) -> bool:

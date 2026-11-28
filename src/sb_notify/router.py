@@ -16,6 +16,15 @@ sent. A key is recorded only once the event reached at least one sink, so a
 failed send never suppresses its retry. Both checks fail open: if the store
 can't be opened or written, the event is sent and one warning is logged.
 
+Inside the config's quiet hours, an event that passed those checks is HELD:
+written to the store's outbox, one row per routed sink, and sent later as a
+digest by `sb_notify.flush`. A held event's dedupe key is recorded at once, so
+its repeats overnight are suppressed and counted rather than queued. If the
+outbox can't be written, the event is sent anyway with a warning: a lost
+alert is worse than a woken human. Any notify() call made outside the window
+first flushes whatever the outbox holds; a failing flush never affects the
+call. `ignore_quiet_hours=True` sends at once.
+
 Neither the log line nor the result ever holds a destination or an env value:
 error text comes only from sb-notify's own safe exceptions, and anything else
 is reduced to its type name.
@@ -71,12 +80,14 @@ _SAFE_ERRORS = (
 
 
 class NotifyStatus(StrEnum):
-    """Overall outcome of one notify() call. Quiet hours add more."""
+    """Overall outcome of one notify() call."""
 
     DELIVERED = "delivered"
     FAILED = "failed"
     UNROUTED = "unrouted"
     SUPPRESSED = "suppressed"
+    # Quiet hours: queued in the outbox, sent by the next flush.
+    HELD = "held"
 
 
 class SuppressReason(StrEnum):
@@ -106,6 +117,8 @@ class NotifyResult:
     error: str | None = None
     # Set when status is SUPPRESSED.
     reason: SuppressReason | None = None
+    # Set when status is HELD: when the window ends, e.g. `07:00 America/New_York`.
+    held_until: str | None = None
 
     @property
     def delivered(self) -> bool:
@@ -148,6 +161,8 @@ _stores: dict[Path, StateStore] = {}
 _stores_lock = threading.Lock()
 # State paths already warned about, so a broken store logs once per process.
 _state_warned: set[str] = set()
+# Non-persistent stores already warned about under quiet hours.
+_quiet_warned: set[str] = set()
 
 
 def clear_state_cache() -> None:
@@ -157,6 +172,7 @@ def clear_state_cache() -> None:
             store.close()
         _stores.clear()
         _state_warned.clear()
+        _quiet_warned.clear()
 
 
 def _store_for(config: Config) -> StateStore:
@@ -179,6 +195,7 @@ def notify(
     dedupe: bool = True,
     state: StateStore | None = None,
     now: Callable[[], float] | None = None,
+    ignore_quiet_hours: bool = False,
     **event_fields: Any,
 ) -> NotifyResult:
     """Route `event` (or an Event built from `event_fields`) to its sinks.
@@ -193,6 +210,9 @@ def notify(
     file at `$SB_NOTIFY_STATE`, the config's `[state] path` or
     `~/.local/state/sb-notify/state.db`, opened once per path. `now` is the
     wall clock in epoch seconds, `time.time` by default (replaceable in tests).
+
+    Inside the config's `[quiet_hours]` the event is HELD for the next flush;
+    `ignore_quiet_hours=True` sends it now instead. Never the default.
 
     Never raises unless `strict`: then a config problem raises ConfigError,
     a bad event its ValueError/TypeError, and a result with nothing delivered
@@ -221,6 +241,7 @@ def notify(
                 _State(loaded, state),
                 now or time.time,
                 dedupe=dedupe,
+                ignore_quiet_hours=ignore_quiet_hours,
             )
         except Exception as exc:
             raised = exc
@@ -250,8 +271,8 @@ def deliver_to(
     """Send `event` to the one configured sink `sink_name`, ignoring routes.
 
     For checking a sink end to end (`sb-notify test`). Same retries and safe
-    errors as `notify()`, but no fallback, dedupe or rate limit: the point is
-    to test this sink.
+    errors as `notify()`, but no fallback, dedupe, rate limit or quiet hours:
+    the point is to test this sink, now.
     Raises ConfigError if the config cannot be loaded or has no such sink;
     a failed send comes back as a FAILED result.
     """
@@ -295,11 +316,26 @@ class _State:
         try:
             if self.store is None:
                 self.store = _store_for(self.config)
+            self._check_persistent(self.store)
             return operation(self.store)
         except Exception as exc:
             self.broken = True
             self._warn(exc)
             return None
+
+    def _check_persistent(self, store: StateStore) -> None:
+        """Warn once per process: held events in a memory store die with it."""
+        quiet = self.config.quiet_hours
+        if store.persistent or quiet is None or not quiet.enabled:
+            return
+        with _stores_lock:
+            if "memory" in _quiet_warned:
+                return
+            _quiet_warned.add("memory")
+        logger.warning(
+            "sb_notify state store is not persistent: events held during quiet hours"
+            " are lost when this process exits"
+        )
 
     def _warn(self, exc: Exception) -> None:
         if self.store is not None:
@@ -326,10 +362,14 @@ def _route(
     now: Callable[[], float],
     *,
     dedupe: bool,
+    ignore_quiet_hours: bool = False,
 ) -> NotifyResult:
+    at = now()
+    quiet = config.quiet_hours
+    if quiet is not None and not quiet.active(at):
+        _auto_flush(config, state, sleep, at)
     if not routed:
         return NotifyResult(NotifyStatus.UNROUTED)
-    at = now()
     key = event.dedupe_key if dedupe and config.dedupe.enabled else None
     if key is not None:
         window = config.dedupe_window(event)
@@ -339,6 +379,17 @@ def _route(
         cap = config.rate_limit.per_source_per_minute
         if state.call(lambda store: store.rate_limited(event.source, cap, at)):
             return NotifyResult(NotifyStatus.SUPPRESSED, reason=SuppressReason.RATE_LIMITED)
+    if quiet is not None and not ignore_quiet_hours and quiet.holds(event.level, at):
+        if state.call(lambda store: store.hold(event, routed, at, record_key=key)) is not None:
+            return NotifyResult(NotifyStatus.HELD, held_until=quiet.until)
+        # No outbox: losing the alert is worse than waking someone.
+        logger.warning(
+            "sb_notify quiet hours could not be honoured (state store unavailable):"
+            " sending source=%s kind=%s level=%s now",
+            event.source,
+            event.kind or "-",
+            event.level,
+        )
     budget = _Budget(MAX_RETRY_WAIT_SECONDS)
     outcomes = [_deliver(config.sinks[name], event, sleep, budget) for name in routed]
     fallback = config.fallback_sink
@@ -353,6 +404,20 @@ def _route(
     return NotifyResult(
         NotifyStatus.DELIVERED if delivered else NotifyStatus.FAILED, tuple(outcomes)
     )
+
+
+def _auto_flush(config: Config, state: _State, sleep: Callable[[float], None], at: float) -> None:
+    """Flush held events before sending, if there are any. Never raises."""
+    store = state.call(lambda s: s if s.outbox_size() else None)
+    if store is None:
+        return
+    try:
+        # Imported here: sb_notify.flush builds on this module.
+        from sb_notify.flush import flush
+
+        flush(config=config, state=store, sleep=sleep, now=lambda: at)
+    except Exception as exc:
+        logger.warning("sb_notify auto-flush failed (%s)", _safe(exc))
 
 
 class _Budget:
