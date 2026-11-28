@@ -3,6 +3,11 @@
 One call from any service, script or job; routing config decides whether it
 goes to Slack, Discord, Telegram or email. Design: ``docs/design.md``.
 
+Routed alerts, where the config picks the sinks::
+
+    from sb_notify import notify
+    notify(source="jt", kind="jt.disk", level="warn", title="Disk 91.5% used")
+
 Direct send, for destinations the application owns::
 
     from sb_notify import Event, get_sink
@@ -11,8 +16,10 @@ Direct send, for destinations the application owns::
 
 from __future__ import annotations
 
+from sb_notify.config import Config, ConfigError, load_config
 from sb_notify.event import Event, Level
 from sb_notify.registry import get_sink
+from sb_notify.router import NotifyError, NotifyResult, NotifyStatus, SinkOutcome, notify
 from sb_notify.sinks.base import (
     DeliveryError,
     DeliveryResult,
@@ -22,15 +29,23 @@ from sb_notify.sinks.base import (
 )
 
 __all__ = [
+    "Config",
+    "ConfigError",
     "DeliveryError",
     "DeliveryResult",
     "Event",
     "InvalidDestinationError",
     "Level",
     "NotificationConfigError",
+    "NotifyError",
+    "NotifyResult",
+    "NotifyStatus",
+    "SinkOutcome",
     "UnsupportedPlatformError",
     "__version__",
     "get_sink",
+    "load_config",
+    "notify",
 ]
 
 __version__ = "0.1.0"
