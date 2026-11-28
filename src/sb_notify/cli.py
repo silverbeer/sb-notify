@@ -8,9 +8,11 @@
 
 Exit codes (docs/design.md, "Delivery semantics"):
 
-    0  delivered to at least one sink, or held for quiet hours (`routes`/`check`:
-       no problem found; `flush`: nothing to do, or every sink delivered)
-    1  every sink failed (`flush`: any sink failed, or the state store is unusable)
+    0  delivered to at least one sink, or held for quiet hours at any sink
+       (`routes`/`check`: no problem found; `flush`: nothing to do, or every
+       sink delivered)
+    1  every sink failed, and none was held (`flush`: any sink failed, or the
+       state store is unusable)
     2  config or usage error: bad config, invalid event, bad --link/--tag
     3  suppressed: a duplicate dedupe key, or the source is over its rate limit
     4  unrouted: no route matched the event
@@ -36,6 +38,7 @@ from sb_notify.config import (
     ConfigError,
     DestinationError,
     QuietHoursConfig,
+    RoutedSink,
     load_config,
 )
 from sb_notify.event import Event, Level
@@ -227,9 +230,12 @@ def _send(args: argparse.Namespace, config: Config) -> int:
         return EXIT_UNROUTED
     if result.status is NotifyStatus.SUPPRESSED:
         return EXIT_SUPPRESSED
-    if not result.delivered:
+    # Sinks held for quiet hours count as handled, like a fully held event.
+    held = any(o.held for o in result.outcomes)
+    if not result.delivered and not held:
         return EXIT_FAILED
-    if args.strict and any(not o.delivered or o.used_fallback for o in result.outcomes):
+    failed = [o for o in result.outcomes if (not o.delivered and not o.held) or o.used_fallback]
+    if args.strict and failed:
         return EXIT_FAILED
     return EXIT_OK
 
@@ -261,28 +267,43 @@ def _routes(args: argparse.Namespace, config: Config) -> int:
         )
     except (TypeError, ValueError) as exc:
         return _error(f"invalid event: {exc}")
-    routed = config.resolve(event)
-    if not routed:
+    targets = config.routed_sinks(event)
+    if not targets:
         print("unrouted: no route matches this event")
         return EXIT_UNROUTED
-    for name in routed:
-        print(_describe(config, name))
-    fallback = config.fallback_sink
-    if fallback and fallback not in routed:
-        print(f"fallback: {_describe(config, fallback)}")
+    at = time.time()
     quiet = config.quiet_hours
+    for target in targets:
+        line = _describe(config, target.name)
+        if target.exempt:
+            line += "  quiet_hours=false"
+        # Inside the window, say what this sink would do right now.
+        if quiet is not None and quiet.active(at):
+            held = quiet.holds(event.level, at) and not target.exempt
+            line += f"  held until {quiet.until}" if held else "  now"
+        print(line)
+    fallback = config.fallback_sink
+    if fallback and fallback not in {target.name for target in targets}:
+        print(f"fallback: {_describe(config, fallback)}")
     if quiet is not None:
-        print(f"quiet hours: {_would_hold(quiet, event.level, time.time())}")
+        print(f"quiet hours: {_would_hold(quiet, event.level, at, targets)}")
     return EXIT_OK
 
 
-def _would_hold(quiet: QuietHoursConfig, level: Level, at: float) -> str:
+def _would_hold(
+    quiet: QuietHoursConfig, level: Level, at: float, targets: tuple[RoutedSink, ...]
+) -> str:
     if not quiet.enabled:
         return "off (enabled = false)"
     if not quiet.contains(at):
         return f"not held: outside {quiet.window} right now"
     if level not in quiet.levels:
         return f"not held: level {level} is not in quiet_hours.levels"
+    held = sum(1 for target in targets if not target.exempt)
+    if not held:
+        return "not held: every route to these sinks has quiet_hours = false"
+    if held < len(targets):
+        return f"held right now at {held} of {len(targets)} sinks, until {quiet.until}"
     return f"held right now, until {quiet.until}"
 
 
@@ -390,6 +411,9 @@ def _report(result: NotifyResult, *, as_json: bool) -> None:
     if result.error:
         print(f"error: {result.error}")
     for o in result.outcomes:
+        if o.held:
+            print(f"{o.sink}  {o.type}  held until {result.held_until}")
+            continue
         state = "ok" if o.delivered else "failed"
         line = f"{o.sink}  {o.type}  {state}  attempts={o.attempts}"
         if o.used_fallback:

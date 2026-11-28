@@ -57,7 +57,7 @@ _TOP_LEVEL = frozenset(
     {"sinks", "routes", "defaults", "dedupe", "rate_limit", "state", "quiet_hours"}
 )
 _SINK_KEYS = frozenset({"type", "destination_env"})
-_ROUTE_KEYS = frozenset({"match", "sinks", "continue", "dedupe_window"})
+_ROUTE_KEYS = frozenset({"match", "sinks", "continue", "dedupe_window", "quiet_hours"})
 _MATCH_LISTS = ("kind", "level", "source")
 _MATCH_KEYS = frozenset({*_MATCH_LISTS, "tags"})
 _DEFAULTS_KEYS = frozenset({"fallback_sink"})
@@ -130,12 +130,29 @@ class Route:
     """Send matching events to `sinks`. `continue_` is the TOML key `continue`.
 
     `dedupe_window` (seconds) overrides `[dedupe] window` for events it takes.
+    `quiet_hours = false` opts the route out of `[quiet_hours]`: its sinks are
+    sent at once inside the window, unless another matched route holds them.
     """
 
     match: Match
     sinks: tuple[str, ...]
     continue_: bool = False
     dedupe_window: float | None = None
+    quiet_hours: bool = True
+
+
+@dataclass(frozen=True)
+class RoutedSink:
+    """One sink an event is routed to.
+
+    `exempt` is True when every matched route reaching the sink has
+    `quiet_hours = false`, so it is sent at once inside quiet hours. A sink
+    also reached through a route that keeps quiet hours is held: nothing wakes
+    anyone unless every route to that sink says so.
+    """
+
+    name: str
+    exempt: bool = False
 
 
 @dataclass(frozen=True)
@@ -236,10 +253,15 @@ class Config:
         The first matching route wins; one with `continue = true` lets
         matching go on, and the sinks of every matched route add up.
         """
-        names: list[str] = []
+        return tuple(sink.name for sink in self.routed_sinks(event))
+
+    def routed_sinks(self, event: Event) -> tuple[RoutedSink, ...]:
+        """`resolve()`, with whether each sink is exempt from quiet hours."""
+        exempt: dict[str, bool] = {}
         for route in self.matched_routes(event):
-            names.extend(name for name in route.sinks if name not in names)
-        return tuple(names)
+            for name in route.sinks:
+                exempt[name] = exempt.get(name, True) and not route.quiet_hours
+        return tuple(RoutedSink(name, flag) for name, flag in exempt.items())
 
     def dedupe_window(self, event: Event) -> float:
         """Seconds: the first matched route's `dedupe_window`, else `[dedupe] window`."""
@@ -460,6 +482,7 @@ def _parse_route(raw: object, index: int, sinks: Mapping[str, SinkConfig]) -> Ro
         sinks=names,
         continue_=proceed,
         dedupe_window=window,
+        quiet_hours=_bool(table, "quiet_hours", label),
     )
 
 

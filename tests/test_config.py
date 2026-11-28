@@ -17,6 +17,7 @@ from sb_notify.config import (
     Match,
     RateLimitConfig,
     Route,
+    RoutedSink,
     SinkConfig,
     config_path,
     parse_config,
@@ -170,6 +171,10 @@ class TestValidation:
             ({"routes": [{"sinks": "a"}]}, "sinks must be a non-empty list"),
             ({"routes": [{"sinks": ["a"], "continue": "yes"}]}, "continue must be true or false"),
             ({"routes": [{"sinks": ["a"], "contine": True}]}, "unknown key in routes"),
+            (
+                {"routes": [{"sinks": ["a"], "quiet_hours": "no"}]},
+                r"routes\[1\]\.quiet_hours must be true or false",
+            ),
             ({"routes": [{"sinks": ["a"], "match": "all"}]}, "match must be a table"),
             ({"routes": [{"sinks": ["a"], "match": {"lvl": ["info"]}}]}, "unknown key"),
             ({"routes": [{"sinks": ["a"], "match": {"level": ["fatal"]}}]}, "'fatal' is not a"),
@@ -267,6 +272,24 @@ class TestMatching:
 
     def test_no_routes(self) -> None:
         assert _config().resolve(_event()) == ()
+
+    def test_routed_sinks_flag_quiet_hours_exempt_sinks(self) -> None:
+        config = _config(
+            {"sinks": ["a", "b"], "quiet_hours": False, "continue": True},
+            {"match": {"level": ["error"]}, "sinks": ["b", "c"]},
+        )
+        # b is also reached through a route that keeps quiet hours: not exempt.
+        assert config.routed_sinks(_event(level="error")) == (
+            RoutedSink("a", exempt=True),
+            RoutedSink("b", exempt=False),
+            RoutedSink("c", exempt=False),
+        )
+        assert config.routed_sinks(_event()) == (
+            RoutedSink("a", exempt=True),
+            RoutedSink("b", exempt=True),
+        )
+        assert config.resolve(_event(level="error")) == ("a", "b", "c")
+        assert config.routes[1].quiet_hours is True
 
 
 class TestDestination:

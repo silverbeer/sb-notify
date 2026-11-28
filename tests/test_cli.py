@@ -287,6 +287,7 @@ class TestSend:
                     "attempts": 1,
                     "error": "stub send failed: HTTP 404",
                     "used_fallback": False,
+                    "held": False,
                 },
                 {
                     "sink": "fb",
@@ -295,6 +296,7 @@ class TestSend:
                     "attempts": 1,
                     "error": None,
                     "used_fallback": True,
+                    "held": False,
                 },
             ],
         }
@@ -919,3 +921,120 @@ class TestQuietHours:
         assert "tg  telegram  failed" in out
         for secret in (TELEGRAM_TOKEN, "tg-secret-token", TELEGRAM_CHAT):
             assert secret not in out + err
+
+
+# Route 1 (team=ops -> a) opts out of quiet hours; route 2 (-> b) keeps them.
+MIXED = CONFIG.replace("continue = true\n", "continue = true\nquiet_hours = false\n") + QUIET
+HELD_B = "b  stub-b  held until 07:00 America/New_York"
+
+
+class TestPerRouteQuietHours:
+    @pytest.fixture
+    def mixed_cfg(self, tmp_path: Path) -> str:
+        path = tmp_path / "mixed.toml"
+        path.write_text(MIXED)
+        return str(path)
+
+    @pytest.fixture(autouse=True)
+    def night(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(time, "time", lambda: NIGHT)
+
+    def ops(self, capsys: pytest.CaptureFixture[str], cfg: str, *extra: str) -> tuple[int, str]:
+        code, out, _ = send(capsys, cfg, "--tag", "team=ops", *extra)
+        return code, out
+
+    def test_routes_marks_each_sink_now_or_held(
+        self, capsys: pytest.CaptureFixture[str], mixed_cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        code, out, _ = run(
+            capsys, "routes", "--source", "jt", "--tag", "team=ops", "--config", mixed_cfg
+        )
+        assert code == cli.EXIT_OK
+        assert out.splitlines() == [
+            "a -> stub-a (destination_env SB_A)  quiet_hours=false  now",
+            "b -> stub-b (destination_env SB_B)  held until 07:00 America/New_York",
+            "fallback: fb -> stub-fb (destination_env SB_FB)",
+            "quiet hours: held right now at 1 of 2 sinks, until 07:00 America/New_York",
+        ]
+        assert not any(sink.sent for sink in sinks.values())
+
+    def test_routes_outside_the_window_shows_only_the_opt_out(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        mixed_cfg: str,
+        sinks: dict[str, StubSink],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(time, "time", lambda: MORNING)
+        out = run(capsys, "routes", "--source", "jt", "--tag", "team=ops", "--config", mixed_cfg)
+        assert out[1].splitlines()[:2] == [
+            "a -> stub-a (destination_env SB_A)  quiet_hours=false",
+            "b -> stub-b (destination_env SB_B)",
+        ]
+
+    def test_routes_level_not_held_is_now_everywhere(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, sinks: dict[str, StubSink]
+    ) -> None:
+        path = tmp_path / "levels.toml"
+        path.write_text(MIXED + 'levels = ["critical"]\n')
+        out = run(capsys, "routes", "--source", "jt", "--config", str(path))[1].splitlines()
+        assert out[0] == "b -> stub-b (destination_env SB_B)  now"
+        assert out[-1] == "quiet hours: not held: level info is not in quiet_hours.levels"
+
+    def test_routes_all_exempt(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path, sinks: dict[str, StubSink]
+    ) -> None:
+        path = tmp_path / "all.toml"
+        path.write_text(
+            '[sinks.a]\ntype = "stub-a"\ndestination_env = "SB_A"\n'
+            '[[routes]]\nsinks = ["a"]\nquiet_hours = false\n' + QUIET
+        )
+        out = run(capsys, "routes", "--source", "x", "--config", str(path))[1].splitlines()
+        assert out == [
+            "a -> stub-a (destination_env SB_A)  quiet_hours=false  now",
+            "quiet hours: not held: every route to these sinks has quiet_hours = false",
+        ]
+
+    def test_send_prints_held_sinks_distinctly_and_exits_0(
+        self, capsys: pytest.CaptureFixture[str], mixed_cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        code, out = self.ops(capsys, mixed_cfg)
+        assert code == cli.EXIT_OK
+        assert out.splitlines() == ["a  stub-a  ok  attempts=1", HELD_B]
+        assert len(sinks["a"].sent) == 1 and not sinks["b"].sent
+
+    def test_strict_passes_with_held_sinks(
+        self, capsys: pytest.CaptureFixture[str], mixed_cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        assert self.ops(capsys, mixed_cfg, "--strict")[0] == cli.EXIT_OK
+
+    def test_failed_now_but_held_exits_0_unless_strict(
+        self, capsys: pytest.CaptureFixture[str], mixed_cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        sinks["a"].failures = [FINAL]
+        sinks["fb"].failures = [FINAL]
+        code, out = self.ops(capsys, mixed_cfg)
+        assert code == cli.EXIT_OK
+        assert out.splitlines() == [
+            "a  stub-a  failed  attempts=1  stub send failed: HTTP 404",
+            HELD_B,
+            "fb  stub-fb  failed  attempts=1  (fallback)  stub send failed: HTTP 404",
+        ]
+        sinks["a"].failures = [FINAL]
+        assert self.ops(capsys, mixed_cfg, "--strict")[0] == cli.EXIT_FAILED
+
+    def test_json_includes_the_held_flag(
+        self, capsys: pytest.CaptureFixture[str], mixed_cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        code, out = self.ops(capsys, mixed_cfg, "--json")
+        assert code == cli.EXIT_OK
+        result = json.loads(out)
+        assert (result["status"], result["delivered"], result["held_until"]) == (
+            "delivered",
+            True,
+            "07:00 America/New_York",
+        )
+        assert [(o["sink"], o["delivered"], o["held"]) for o in result["outcomes"]] == [
+            ("a", True, False),
+            ("b", False, True),
+        ]

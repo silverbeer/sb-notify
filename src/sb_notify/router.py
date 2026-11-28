@@ -25,6 +25,12 @@ alert is worse than a woken human. Any notify() call made outside the window
 first flushes whatever the outbox holds; a failing flush never affects the
 call. `ignore_quiet_hours=True` sends at once.
 
+A route with `quiet_hours = false` opts out: a sink reached only through
+such routes is sent at once while the others are held. The result is then
+DELIVERED or FAILED by the sinks sent now, with `held_until` set and an
+outcome marked `held` for each held sink. A sink also reached through a
+route that keeps quiet hours is held.
+
 Neither the log line nor the result ever holds a destination or an env value:
 error text comes only from sb-notify's own safe exceptions, and anything else
 is reduced to its type name.
@@ -46,6 +52,7 @@ from sb_notify.config import (
     Config,
     ConfigError,
     DestinationError,
+    RoutedSink,
     SinkConfig,
     config_path,
     load_config,
@@ -99,7 +106,11 @@ class SuppressReason(StrEnum):
 
 @dataclass(frozen=True)
 class SinkOutcome:
-    """What happened at one sink. `error` is safe text, set when not delivered."""
+    """What happened at one sink. `error` is safe text, set when a send failed.
+
+    `held` marks a sink kept in the outbox for quiet hours while other sinks
+    of the same event were sent now: not delivered, not attempted, no error.
+    """
 
     sink: str
     type: str
@@ -107,6 +118,7 @@ class SinkOutcome:
     attempts: int
     error: str | None = None
     used_fallback: bool = False
+    held: bool = False
 
 
 @dataclass(frozen=True)
@@ -117,7 +129,8 @@ class NotifyResult:
     error: str | None = None
     # Set when status is SUPPRESSED.
     reason: SuppressReason | None = None
-    # Set when status is HELD: when the window ends, e.g. `07:00 America/New_York`.
+    # Set when any sink was held (status HELD, or DELIVERED/FAILED with some
+    # sinks sent now): when the window ends, e.g. `07:00 America/New_York`.
     held_until: str | None = None
 
     @property
@@ -130,7 +143,9 @@ class NotifyError(RuntimeError):
 
     def __init__(self, result: NotifyResult) -> None:
         reasons = [result.error] if result.error else []
-        reasons += [f"{o.sink}: {o.error}" for o in result.outcomes if not o.delivered]
+        reasons += [
+            f"{o.sink}: {o.error}" for o in result.outcomes if not o.delivered and not o.held
+        ]
         super().__init__("notify failed: " + ("; ".join(reasons) or "no sink delivered"))
         self.result = result
 
@@ -211,7 +226,8 @@ def notify(
     `~/.local/state/sb-notify/state.db`, opened once per path. `now` is the
     wall clock in epoch seconds, `time.time` by default (replaceable in tests).
 
-    Inside the config's `[quiet_hours]` the event is HELD for the next flush;
+    Inside the config's `[quiet_hours]` the event is HELD for the next flush,
+    except at sinks whose routes all have `quiet_hours = false`;
     `ignore_quiet_hours=True` sends it now instead. Never the default.
 
     Never raises unless `strict`: then a config problem raises ConfigError,
@@ -232,11 +248,12 @@ def notify(
         fields = _log_fields(built, {})
         try:
             loaded = _config(config)
-            routed = loaded.resolve(built)
+            targets = loaded.routed_sinks(built)
+            routed = tuple(target.name for target in targets)
             result = _route(
                 loaded,
                 built,
-                routed,
+                targets,
                 sleep,
                 _State(loaded, state),
                 now or time.time,
@@ -356,7 +373,7 @@ class _State:
 def _route(
     config: Config,
     event: Event,
-    routed: tuple[str, ...],
+    targets: tuple[RoutedSink, ...],
     sleep: Callable[[float], None],
     state: _State,
     now: Callable[[], float],
@@ -365,6 +382,7 @@ def _route(
     ignore_quiet_hours: bool = False,
 ) -> NotifyResult:
     at = now()
+    routed = tuple(target.name for target in targets)
     quiet = config.quiet_hours
     if quiet is not None and not quiet.active(at):
         _auto_flush(config, state, sleep, at)
@@ -379,30 +397,54 @@ def _route(
         cap = config.rate_limit.per_source_per_minute
         if state.call(lambda store: store.rate_limited(event.source, cap, at)):
             return NotifyResult(NotifyStatus.SUPPRESSED, reason=SuppressReason.RATE_LIMITED)
+    held: tuple[str, ...] = ()
+    held_until: str | None = None
     if quiet is not None and not ignore_quiet_hours and quiet.holds(event.level, at):
-        if state.call(lambda store: store.hold(event, routed, at, record_key=key)) is not None:
-            return NotifyResult(NotifyStatus.HELD, held_until=quiet.until)
-        # No outbox: losing the alert is worse than waking someone.
-        logger.warning(
-            "sb_notify quiet hours could not be honoured (state store unavailable):"
-            " sending source=%s kind=%s level=%s now",
-            event.source,
-            event.kind or "-",
-            event.level,
-        )
+        # Exempt only if every route to the sink opted out (RoutedSink.exempt).
+        held = tuple(target.name for target in targets if not target.exempt)
+        held_until = quiet.until if held else None
+    if held:
+        # The key is recorded with the hold: a held sink counts as reached.
+        if state.call(lambda store: store.hold(event, held, at, record_key=key)) is not None:
+            if len(held) == len(routed):
+                return NotifyResult(NotifyStatus.HELD, held_until=held_until)
+        else:
+            # No outbox: losing the alert is worse than waking someone.
+            logger.warning(
+                "sb_notify quiet hours could not be honoured (state store unavailable):"
+                " sending source=%s kind=%s level=%s now",
+                event.source,
+                event.kind or "-",
+                event.level,
+            )
+            held, held_until = (), None
     budget = _Budget(MAX_RETRY_WAIT_SECONDS)
-    outcomes = [_deliver(config.sinks[name], event, sleep, budget) for name in routed]
+    sent = [
+        _deliver(config.sinks[name], event, sleep, budget) for name in routed if name not in held
+    ]
     fallback = config.fallback_sink
-    if not any(o.delivered for o in outcomes) and fallback and fallback not in routed:
-        outcomes.append(
+    # Only the sinks sent now can trigger the fallback; held sinks never do.
+    if not any(o.delivered for o in sent) and fallback and fallback not in routed:
+        sent.append(
             _deliver(config.sinks[fallback], event, sleep, budget, attempts=1, fallback=True)
         )
-    delivered = any(o.delivered for o in outcomes)
-    if delivered and key is not None:
+    delivered = any(o.delivered for o in sent)
+    if delivered and key is not None and not held:
         # Only now: a send that failed everywhere must not suppress its retry.
         state.call(lambda store: store.record_delivery(key, at))
+    by_sink = {o.sink: o for o in sent if not o.used_fallback}
+    outcomes = [by_sink.get(name) or _held(config.sinks[name]) for name in routed]
+    outcomes += [o for o in sent if o.used_fallback]
     return NotifyResult(
-        NotifyStatus.DELIVERED if delivered else NotifyStatus.FAILED, tuple(outcomes)
+        NotifyStatus.DELIVERED if delivered else NotifyStatus.FAILED,
+        tuple(outcomes),
+        held_until=held_until,
+    )
+
+
+def _held(sink_config: SinkConfig) -> SinkOutcome:
+    return SinkOutcome(
+        sink=sink_config.name, type=sink_config.type, delivered=False, attempts=0, held=True
     )
 
 
@@ -492,11 +534,13 @@ def _log(
 ) -> None:
     latency_ms = round((time.monotonic() - started) * 1000)
     delivered = [o.sink for o in result.outcomes if o.delivered]
+    held = [o.sink for o in result.outcomes if o.held]
     record = {
         **fields,
         "outcome": str(result.status),
         "sinks": list(routed),
         "delivered": delivered,
+        "held": held,
         "fallback": next((o.sink for o in result.outcomes if o.used_fallback), None),
         "latency_ms": latency_ms,
         "error": result.error,
@@ -505,7 +549,7 @@ def _log(
     level = logging.WARNING if result.status is NotifyStatus.FAILED else logging.INFO
     logger.log(
         level,
-        "notify outcome=%s source=%s kind=%s level=%s sinks=%s delivered=%s latency_ms=%d%s%s",
+        "notify outcome=%s source=%s kind=%s level=%s sinks=%s delivered=%s latency_ms=%d%s%s%s",
         result.status,
         fields["source"],
         fields["kind"] or "-",
@@ -513,6 +557,7 @@ def _log(
         ",".join(routed) or "-",
         ",".join(delivered) or "-",
         latency_ms,
+        f" held={','.join(held)}" if held else "",
         f" reason={result.reason}" if result.reason is not None else "",
         _failures(result),
         extra={"sb_notify": record},
@@ -520,7 +565,7 @@ def _log(
 
 
 def _failures(result: NotifyResult) -> str:
-    parts = [f"{o.sink}: {o.error}" for o in result.outcomes if not o.delivered]
+    parts = [f"{o.sink}: {o.error}" for o in result.outcomes if not o.delivered and not o.held]
     if result.error:
         parts.insert(0, result.error)
     return f" errors={'; '.join(parts)!r}" if parts else ""
