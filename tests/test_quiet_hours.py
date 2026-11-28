@@ -21,8 +21,10 @@ from sb_notify import (
     ConfigError,
     Event,
     Level,
+    NotifyError,
     NotifyResult,
     NotifyStatus,
+    SinkOutcome,
     StateError,
     StateStore,
     SuppressReason,
@@ -31,7 +33,7 @@ from sb_notify import (
     router,
 )
 from sb_notify.config import QuietHoursConfig, parse_config
-from sb_notify.sinks.base import DeliveryResult, Sink
+from sb_notify.sinks.base import DeliveryError, DeliveryResult, Sink
 from sb_notify.state import STATE_ENV
 
 NY = ZoneInfo("America/New_York")
@@ -45,6 +47,7 @@ def local(year: int, month: int, day: int, hour: int, minute: int = 0, *, fold: 
 
 NIGHT = local(2026, 11, 28, 23, 0)
 MORNING = local(2026, 11, 29, 7, 30)
+FINAL = DeliveryError("stub send failed: HTTP 404")
 
 
 class StubSink(Sink):
@@ -528,3 +531,198 @@ class TestMigration:
         store.hold(Event(source="jt", title="t"), ["a"], NIGHT)
         assert store.outbox_size() == 1
         store.close()
+
+
+SCORE = {"source": "mt", "kind": "mt.tournament_score", "level": "info", "title": "2-1"}
+
+
+def mixed(**tables: Any) -> Config:
+    """`a` is a score feed with `quiet_hours = false`; `b` takes everything, held."""
+    return config(
+        routes=[
+            {
+                "match": {"kind": ["mt.tournament_score"]},
+                "sinks": ["a"],
+                "quiet_hours": False,
+                "continue": True,
+            },
+            {"sinks": ["b"]},
+        ],
+        **tables,
+    )
+
+
+class TestPerRouteOptOut:
+    def test_route_key_parses_and_defaults_to_true(self) -> None:
+        routes = mixed().routes
+        assert [route.quiet_hours for route in routes] == [False, True]
+
+    @pytest.mark.parametrize("value", ["false", 0, None])
+    def test_route_key_must_be_a_bool(self, value: object) -> None:
+        with pytest.raises(ConfigError, match=r"routes\[1\]\.quiet_hours must be true or false"):
+            config(routes=[{"sinks": ["a"], "quiet_hours": value}])
+
+    def test_exempt_only_route_sends_during_the_window(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        cfg = config(routes=[{"sinks": ["a", "b"], "quiet_hours": False}])
+        result = send(cfg, store, NIGHT, **SCORE)
+        assert result.status is NotifyStatus.DELIVERED
+        assert result.held_until is None
+        assert not any(o.held for o in result.outcomes)
+        assert len(a.sent) == len(b.sent) == 1
+        assert outbox(store) == []
+
+    def test_route_keeping_quiet_hours_holds(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        cfg = config(routes=[{"sinks": ["a", "b"], "quiet_hours": True}])
+        result = send(cfg, store, NIGHT, **SCORE)
+        assert result == NotifyResult(NotifyStatus.HELD, held_until="07:00 America/New_York")
+        assert not a.sent and not b.sent
+
+    def test_event_matching_both_sends_exempt_and_holds_the_rest(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        result = send(mixed(), store, NIGHT, dedupe_key="score:1", **SCORE)
+        assert result.status is NotifyStatus.DELIVERED
+        assert result.delivered
+        assert result.held_until == "07:00 America/New_York"
+        assert result.outcomes == (
+            SinkOutcome(sink="a", type="stub-a", delivered=True, attempts=1),
+            SinkOutcome(sink="b", type="stub-b", delivered=False, attempts=0, held=True),
+        )
+        assert len(a.sent) == 1 and not b.sent
+        assert [row[0] for row in outbox(store)] == ["b"]
+        # Recorded once, with the hold: the repeat is a duplicate everywhere.
+        repeat = send(mixed(), store, NIGHT + 60, dedupe_key="score:1", **SCORE)
+        assert repeat.reason is SuppressReason.DUPLICATE
+        assert len(a.sent) == 1
+
+    def test_non_matching_event_is_held_everywhere(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        assert send(mixed(), store, NIGHT).status is NotifyStatus.HELD
+        assert [row[0] for row in outbox(store)] == ["b"]
+
+    def test_same_sink_through_both_kinds_of_route_is_held(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        cfg = config(
+            routes=[
+                {"sinks": ["a"], "quiet_hours": False, "continue": True},
+                {"sinks": ["a"]},
+            ]
+        )
+        result = send(cfg, store, NIGHT, **SCORE)
+        assert result == NotifyResult(NotifyStatus.HELD, held_until="07:00 America/New_York")
+        assert not a.sent
+        assert [row[0] for row in outbox(store)] == ["a"]
+
+    def test_failed_exempt_sink_is_failed_with_held_until(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        a.failures = [FINAL]
+        result = send(mixed(), store, NIGHT, dedupe_key="score:2", **SCORE)
+        assert result.status is NotifyStatus.FAILED
+        assert result.held_until == "07:00 America/New_York"
+        assert [(o.sink, o.delivered, o.held, o.error) for o in result.outcomes] == [
+            ("a", False, False, "stub send failed: HTTP 404"),
+            ("b", False, True, None),
+        ]
+        # Held at b, so the key counts as reached.
+        assert store.dedupe_entry("score:2") is not None
+
+    def test_strict_names_only_the_failed_sink(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        a.failures = [FINAL]
+        with pytest.raises(NotifyError) as exc:
+            send(mixed(), store, NIGHT, strict=True, **SCORE)
+        assert str(exc.value) == "notify failed: a: stub send failed: HTTP 404"
+        assert send(mixed(), store, NIGHT, strict=True, **SCORE).delivered
+
+    def test_fallback_is_never_triggered_by_held_sinks(
+        self, a: StubSink, b: StubSink, store: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        c = StubSink()
+        monkeypatch.setitem(registry._sinks, "stub-c", c)
+        monkeypatch.setenv("SB_C", "dest-secret-c")
+        sinks = {
+            "a": {"type": "stub-a", "destination_env": "SB_A"},
+            "b": {"type": "stub-b", "destination_env": "SB_B"},
+            "c": {"type": "stub-c", "destination_env": "SB_C"},
+        }
+        cfg = mixed(sinks=sinks, defaults={"fallback_sink": "c"})
+        # All held: no send at all, fallback included.
+        assert send(cfg, store, NIGHT).status is NotifyStatus.HELD
+        # Exempt sink delivered, b held: fallback not needed.
+        result = send(cfg, store, NIGHT, **SCORE)
+        assert result.status is NotifyStatus.DELIVERED
+        assert not c.sent
+        # Exempt sink failed: fallback covers the sinks sent now, b stays held.
+        a.failures = [FINAL]
+        result = send(cfg, store, NIGHT, **SCORE)
+        assert result.status is NotifyStatus.DELIVERED
+        assert [(o.sink, o.delivered, o.held, o.used_fallback) for o in result.outcomes] == [
+            ("a", False, False, False),
+            ("b", False, True, False),
+            ("c", True, False, True),
+        ]
+        assert len(c.sent) == 1
+        assert [row[0] for row in outbox(store)] == ["b", "b", "b"]
+
+    def test_outside_the_window_is_unchanged(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        result = send(mixed(), store, MORNING, **SCORE)
+        assert result.status is NotifyStatus.DELIVERED
+        assert result.held_until is None
+        assert [(o.sink, o.delivered, o.held) for o in result.outcomes] == [
+            ("a", True, False),
+            ("b", True, False),
+        ]
+        assert outbox(store) == []
+
+    def test_ignore_quiet_hours_is_unchanged(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        result = send(mixed(), store, NIGHT, ignore_quiet_hours=True, **SCORE)
+        assert result.status is NotifyStatus.DELIVERED
+        assert result.held_until is None
+        assert len(a.sent) == len(b.sent) == 1
+        assert outbox(store) == []
+
+    def test_level_outside_quiet_levels_sends_everywhere(
+        self, a: StubSink, b: StubSink, store: StateStore
+    ) -> None:
+        cfg = mixed(quiet_hours={**QUIET, "levels": ["warn"]})
+        result = send(cfg, store, NIGHT, **SCORE)
+        assert result.held_until is None
+        assert len(a.sent) == len(b.sent) == 1
+
+    def test_store_unavailable_sends_every_sink(self, a: StubSink, b: StubSink) -> None:
+        class NoHold(StateStore):
+            def hold(
+                self, event: Event, sinks: Any, now: float, record_key: str | None = None
+            ) -> int:
+                raise StateError("state write failed (OperationalError)")
+
+        result = send(mixed(), NoHold.memory(), NIGHT, **SCORE)
+        assert result.status is NotifyStatus.DELIVERED
+        assert result.held_until is None
+        assert len(a.sent) == len(b.sent) == 1
+
+    def test_mixed_outcome_is_one_log_line(
+        self, a: StubSink, b: StubSink, store: StateStore, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="sb_notify")
+        send(mixed(), store, NIGHT, **SCORE)
+        (record,) = caplog.records
+        message = record.getMessage()
+        assert record.levelno == logging.INFO
+        assert "outcome=delivered" in message
+        assert "sinks=a,b delivered=a" in message
+        assert " held=b" in message
+        assert "errors=" not in message
+        assert record.sb_notify["held"] == ["b"]

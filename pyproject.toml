@@ -1,6 +1,6 @@
 [project]
 name = "sb-notify"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared outbound notifications: one notify() call, config routes it to Slack, Discord, Telegram or email."
 readme = "README.md"
 license = "MIT"

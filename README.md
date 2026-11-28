@@ -103,7 +103,7 @@ notify(source="mt-backend", kind="mt.invite_request", level="info", title="New i
 result.status    # NotifyStatus.DELIVERED, FAILED, UNROUTED, SUPPRESSED or HELD
 result.reason    # SuppressReason.DUPLICATE or RATE_LIMITED when suppressed
 result.held_until  # "07:00 America/New_York" when held for quiet hours
-result.outcomes  # per sink: delivered, attempts, safe error text
+result.outcomes  # per sink: delivered, held, attempts, safe error text
 ```
 
 ### Quiet hours
@@ -133,12 +133,47 @@ digest = true                   # default; false sends held events one by one
   double-send. A sink that fails keeps its events for the next flush.
 - `notify(..., ignore_quiet_hours=True)` / `send --ignore-quiet-hours` sends
   now; `sb-notify test` always does.
+- A route with `quiet_hours = false` opts out, for feeds meant to be live
+  (see below).
 - **If the state file is unusable, held events are sent anyway**, with a
   warning per event: a lost alert is worse than a woken human. `sb-notify
   check` flags this (exit 2).
 - The window is checked against the time zone database. sb-notify depends on
   the `tzdata` package, which `zoneinfo` falls back to when the system has no
   `/usr/share/zoneinfo` (slim containers), so the config loads everywhere.
+
+#### Real-time routes: `quiet_hours = false`
+
+A community feed, such as tournament scores posted to a Discord channel,
+should go out as it happens while ops alerts stay held overnight. Set
+`quiet_hours = false` on its route (the default is `true`):
+
+```toml
+[sinks.discord-scores]
+type = "discord"
+destination_env = "SB_NOTIFY_DISCORD_SCORES_WEBHOOK"
+
+[[routes]]
+match = { kind = ["mt.tournament_score"] }
+sinks = ["discord-scores"]
+quiet_hours = false            # post scores live, even at 23:00
+continue = true                # and let the ops routes below see the event too
+
+[[routes]]
+match = { level = ["warn", "error", "critical"] }
+sinks = ["slack-alerts"]       # still held until 07:00
+```
+
+The decision is per sink. Inside the window, a sink reached **only** through
+routes with `quiet_hours = false` is sent now; a sink reached through any route
+that keeps quiet hours is held, even if an opted-out route also names it
+(nothing wakes anyone unless every route to that sink says so). When an event
+is sent to some sinks and held at others, the result is `DELIVERED` (or
+`FAILED` if every sink sent now failed), `held_until` is set, and the held
+sinks' outcomes have `held = true`. The fallback sink covers only the sinks
+sent now. `sb-notify routes` marks each sink `now` or `held until 07:00
+America/New_York` while the window is active, and `send` prints held sinks
+on their own line and exits 0.
 
 Schedule `sb-notify flush` at `end`, so the digest arrives even if nothing
 else calls `notify()` that morning. It also prunes old dedupe and rate-limit
@@ -268,6 +303,12 @@ op run --env-file=$HOME/.config/sb-notify/op.env -- \
   sb-notify send --source jt --level warn --title "Disk 91.5% used"
 op run --env-file=$HOME/.config/sb-notify/op.env -- sb-notify check
 ```
+
+## Changelog
+
+- **0.2.0**: per-route quiet-hours opt-out (`quiet_hours = false` on a route).
+- **0.1.0**: initial release: routed alerts, direct send, CLI, dedupe and rate
+  limits, quiet hours with digest.
 
 ## Development
 
