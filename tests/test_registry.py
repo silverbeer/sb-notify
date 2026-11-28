@@ -6,13 +6,19 @@ import sb_notify
 from sb_notify import registry
 from sb_notify.sinks.base import UnsupportedPlatformError
 from sb_notify.sinks.discord import DiscordSink
+from sb_notify.sinks.email import EmailSink
 from sb_notify.sinks.slack import SlackSink
 from sb_notify.sinks.telegram import TelegramSink
 
 
 def test_registers_the_v1_sinks_in_order() -> None:
-    assert registry.sink_ids() == ["slack", "discord", "telegram"]
-    assert [type(s) for s in registry.all_sinks()] == [SlackSink, DiscordSink, TelegramSink]
+    assert registry.sink_ids() == ["slack", "discord", "telegram", "email"]
+    assert [type(s) for s in registry.all_sinks()] == [
+        SlackSink,
+        DiscordSink,
+        TelegramSink,
+        EmailSink,
+    ]
 
 
 def test_get_sink() -> None:
@@ -37,7 +43,7 @@ def test_duplicate_id_is_refused() -> None:
 
 def test_all_sinks_is_a_copy() -> None:
     registry.all_sinks().clear()
-    assert len(registry.all_sinks()) == 3
+    assert len(registry.all_sinks()) == 4
 
 
 def test_public_api() -> None:

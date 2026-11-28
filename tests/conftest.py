@@ -13,20 +13,30 @@ SLACK_URL = "https://hooks.slack.com/" + "/".join(["services", "TEAM1", "BOT2", 
 DISCORD_URL = "https://discord.com/api/webhooks/" + "/".join(["123", "discord-secret_4"])
 TELEGRAM_CHAT = "-1001234567890"
 TELEGRAM_TOKEN = "123:" + "tg-secret-token"
+RESEND_KEY = "re_" + "resend-secret-key"
+EMAIL_FROM = "alerts@example.net"
+EMAIL_TO = "ops@example.com, oncall@example.org"
 
 # A valid destination per registered sink, and the strings that must never
 # leak from it. A new sink fails the contract suite until it has an entry.
-DESTINATIONS = {"slack": SLACK_URL, "discord": DISCORD_URL, "telegram": TELEGRAM_CHAT}
+DESTINATIONS = {
+    "slack": SLACK_URL,
+    "discord": DISCORD_URL,
+    "telegram": TELEGRAM_CHAT,
+    "email": EMAIL_TO,
+}
 SECRETS = {
     "slack": ("slacksecret3", SLACK_URL),
     "discord": ("discord-secret_4", DISCORD_URL),
     "telegram": ("tg-secret-token", TELEGRAM_CHAT),
+    "email": ("resend-secret-key", "ops@example.com", "oncall@example.org"),
 }
 # A body each sink's provider sends back for a successful post.
 OK_BODIES: dict[str, httpx.Response] = {
     "slack": httpx.Response(200, text="ok"),
     "discord": httpx.Response(204),
     "telegram": httpx.Response(200, json={"ok": True, "result": {"message_id": 77}}),
+    "email": httpx.Response(200, json={"id": "4ef9a417-02e9-4d39-ad75-9611e0fcc33c"}),
 }
 
 
@@ -54,6 +64,13 @@ class Recorder:
 def telegram_token(monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TELEGRAM_TOKEN)
     return TELEGRAM_TOKEN
+
+
+@pytest.fixture
+def resend_env(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setenv("RESEND_API_KEY", RESEND_KEY)
+    monkeypatch.setenv("SB_NOTIFY_EMAIL_FROM", EMAIL_FROM)
+    return RESEND_KEY
 
 
 def answer(response: httpx.Response) -> Recorder:

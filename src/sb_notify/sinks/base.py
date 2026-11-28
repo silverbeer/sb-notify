@@ -104,23 +104,32 @@ def _body_wait(body: object) -> float | None:
     return _seconds(body.get("retry_after") or nested)
 
 
+# 429 bodies that mean a quota is used up, not a rate limit (Resend's error
+# `name`). The provider drops the message, and a retry fails the same way until
+# the day or month resets, so they are final.
+_QUOTA_EXHAUSTED = frozenset({"daily_quota_exceeded", "monthly_quota_exceeded"})
+
+
 def classify_failure(exc: BaseException) -> tuple[bool, float | None]:
     """(retryable, retry_after seconds) for a provider failure. Pure.
 
     Retryable: HTTP 429 and 5xx, timeouts and other transport errors, and a
     provider error body that names a wait (Discord's and Telegram's rate
-    limits). Anything else, e.g. a deleted webhook (404) or a bad chat ID
-    (400), will fail the same way again, so it is final.
+    limits). Anything else, e.g. a deleted webhook (404), a bad chat ID
+    (400) or a 429 saying a send quota is used up, will fail the same way
+    again, so it is final.
     """
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
+        try:
+            body = exc.response.json()
+        except Exception:
+            body = None
         wait = _seconds(exc.response.headers.get("Retry-After"))
         if wait is None:
-            try:
-                body = exc.response.json()
-            except Exception:
-                body = None
             wait = _body_wait(body)
+        if code == 429 and isinstance(body, dict) and body.get("name") in _QUOTA_EXHAUSTED:
+            return False, wait
         return (code == 429 or code >= 500), wait
     if isinstance(exc, httpx.TransportError):
         return True, None
@@ -253,15 +262,22 @@ class Sink(ABC):
             ) from None
 
     def _post(
-        self, url: str, payload: dict[str, Any], params: dict[str, str] | None = None
+        self,
+        url: str,
+        payload: dict[str, Any],
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
-        """POST JSON and raise on a non-2xx answer. Redirects are not followed."""
+        """POST JSON and raise on a non-2xx answer. Redirects are not followed.
+
+        `headers` carry credentials (an API key); httpx does not log them.
+        """
         token = _SENDING.set(True)
         try:
             with httpx.Client(
                 transport=self._transport, timeout=self.timeout_seconds, follow_redirects=False
             ) as client:
-                response = client.post(url, json=payload, params=params)
+                response = client.post(url, json=payload, params=params, headers=headers)
         finally:
             _SENDING.reset(token)
         response.raise_for_status()

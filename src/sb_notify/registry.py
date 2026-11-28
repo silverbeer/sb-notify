@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from sb_notify.sinks.base import Sink, UnsupportedPlatformError
 from sb_notify.sinks.discord import DiscordSink
+from sb_notify.sinks.email import EmailSink
 from sb_notify.sinks.slack import SlackSink
 from sb_notify.sinks.telegram import TelegramSink
 
@@ -42,3 +43,4 @@ def sink_ids() -> list[str]:
 register(SlackSink())
 register(DiscordSink())
 register(TelegramSink())
+register(EmailSink())
