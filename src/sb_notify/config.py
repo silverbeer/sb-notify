@@ -56,7 +56,8 @@ DEFAULT_PATH = Path("~/.config/sb-notify/config.toml")
 _TOP_LEVEL = frozenset(
     {"sinks", "routes", "defaults", "dedupe", "rate_limit", "state", "quiet_hours"}
 )
-_SINK_KEYS = frozenset({"type", "destination_env"})
+_SINK_KEYS = frozenset({"type", "destination_env", "format"})
+SINK_FORMATS = ("full", "compact")
 _ROUTE_KEYS = frozenset({"match", "sinks", "continue", "dedupe_window", "quiet_hours"})
 _MATCH_LISTS = ("kind", "level", "source")
 _MATCH_KEYS = frozenset({*_MATCH_LISTS, "tags"})
@@ -83,11 +84,16 @@ class DestinationError(RuntimeError):
 
 @dataclass(frozen=True)
 class SinkConfig:
-    """One named sink: a platform plus the env var holding its destination."""
+    """One named sink: a platform plus the env var holding its destination.
+
+    `format` is how routed events are laid out there: "full" (marker, title,
+    body, links, footer) or "compact" (title, then body and links on one line).
+    """
 
     name: str
     type: str
     destination_env: str
+    format: str = "full"
 
     def destination(self) -> str:
         """The destination, read from the environment now. Raises DestinationError."""
@@ -459,7 +465,10 @@ def _parse_sinks(raw: Mapping[str, Any]) -> dict[str, SinkConfig]:
         env = table.get("destination_env")
         if not isinstance(env, str) or not env.strip():
             raise ConfigError(f"sinks.{name}.destination_env must be a non-empty string")
-        sinks[name] = SinkConfig(name=name, type=sink_type, destination_env=env)
+        layout = table.get("format", "full")
+        if layout not in SINK_FORMATS:
+            raise ConfigError(f"sinks.{name}.format must be one of {', '.join(SINK_FORMATS)}")
+        sinks[name] = SinkConfig(name=name, type=sink_type, destination_env=env, format=layout)
     return sinks
 
 

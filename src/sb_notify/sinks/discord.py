@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 import httpx
 
 from sb_notify.event import Event
-from sb_notify.formatting import Style, compose, defang_mentions
+from sb_notify.formatting import Style, compose, compose_compact, defang_mentions
 from sb_notify.sinks.base import Capability, DeliveryResult, Sink
 
 # Inline markup, plus "[" "]" so text cannot make a masked link that shows one
@@ -48,6 +48,9 @@ class DiscordSink(Sink):
 
     def format_event(self, event: Event) -> str:
         return compose(event, STYLE, self.message_limit)
+
+    def format_compact(self, event: Event) -> str:
+        return compose_compact(event, STYLE, self.message_limit)
 
     def _deliver(self, destination: str, content: str) -> DeliveryResult:
         # Discord-flavored markdown is permissive, so plain text goes as-is.

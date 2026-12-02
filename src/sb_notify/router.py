@@ -498,7 +498,11 @@ def _deliver(
     while True:
         attempt += 1
         try:
-            sink.send_event(destination, event)
+            if sink_config.format == "compact":
+                sink.send_event(destination, event, compact=True)
+            else:
+                # Positional only: subclasses that override send_event keep working.
+                sink.send_event(destination, event)
             return outcome(attempt)
         except Exception as exc:
             if not isinstance(exc, DeliveryError) or not exc.retryable or attempt >= attempts:

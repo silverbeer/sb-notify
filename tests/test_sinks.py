@@ -487,3 +487,32 @@ class TestEmail:
     def test_has_no_threads(self) -> None:
         with pytest.raises(NotImplementedError):
             EmailSink().send_in_thread(EMAIL_TO, "x", None, "t")
+
+
+class TestCompactLayout:
+    """The Fest score feed as Discord, Slack and Telegram lay it out (SB-1960)."""
+
+    EVENT = Event(
+        source="mt-backend",
+        kind="mt.match_final",
+        title="Queen City Mutiny FC Academy 0-5 IFA Academy",
+        body="U17 · Showcase · Group 12",
+        links=[("Match", "https://missingtable.com/?matchId=42")],
+    )
+
+    def test_discord(self) -> None:
+        assert DiscordSink().format_compact(self.EVENT) == (
+            "**Queen City Mutiny FC Academy 0-5 IFA Academy**\n"
+            "U17 · Showcase · Group 12 · [Match](https://missingtable.com/?matchId=42)"
+        )
+
+    @pytest.mark.parametrize("sink", [DiscordSink(), SlackSink(), TelegramSink()])
+    def test_no_marker_no_footer(self, sink: object) -> None:
+        text = sink.format_compact(self.EVENT)  # type: ignore[attr-defined]
+        assert LEVEL_MARKERS[Level.INFO] not in text
+        assert "mt.match_final" not in text
+        assert text.count("\n") == 1
+
+    def test_email_keeps_the_full_layout(self) -> None:
+        sink = EmailSink()
+        assert sink.format_compact(self.EVENT) == sink.format_event(self.EVENT)

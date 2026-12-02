@@ -7,7 +7,7 @@ import re
 from typing import Any, ClassVar
 
 from sb_notify.event import Event
-from sb_notify.formatting import Style, compose
+from sb_notify.formatting import Style, compose, compose_compact
 from sb_notify.sinks.base import DeliveryResult, NotificationConfigError, ProviderError, Sink
 
 TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
@@ -50,6 +50,9 @@ class TelegramSink(Sink):
 
     def format_event(self, event: Event) -> str:
         return compose(event, STYLE, self.message_limit)
+
+    def format_compact(self, event: Event) -> str:
+        return compose_compact(event, STYLE, self.message_limit)
 
     def _deliver(self, destination: str, content: str) -> DeliveryResult:
         return self._deliver_formatted(destination, escape(content))
