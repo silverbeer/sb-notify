@@ -8,6 +8,7 @@ from sb_notify.formatting import (
     TITLE_MAX,
     Style,
     compose,
+    compose_compact,
     defang_mentions,
     footer_text,
     truncate,
@@ -122,3 +123,39 @@ def test_footer_is_never_cut() -> None:
 def test_footer_parts_are_capped() -> None:
     footer = footer_text(Event(source="s" * 1000, title="T"))
     assert utf16_len(footer) == TITLE_MAX
+
+
+class TestComposeCompact:
+    """A feed item: no marker, no footer, links on the body's line (SB-1960)."""
+
+    def test_title_then_body_and_links_on_one_line(self) -> None:
+        event = Event(
+            source="mt-backend",
+            kind="mt.match_final",
+            title="Home 1-2 Away",
+            body="U17 · Showcase · Group 12",
+            links=[("Match", "https://x/?matchId=1")],
+        )
+        assert compose_compact(event, PLAIN, 2000) == (
+            "*Home 1-2 Away*\nU17 · Showcase · Group 12 · Match https://x/?matchId=1"
+        )
+
+    def test_no_marker_and_no_footer(self) -> None:
+        text = compose_compact(Event(source="s", kind="k.x", title="t", body="b"), PLAIN, 2000)
+        assert INFO not in text
+        assert "s · k.x" not in text
+        assert text == "*t*\nb"
+
+    def test_title_alone(self) -> None:
+        assert compose_compact(Event(source="s", title="t"), PLAIN, 2000) == "*t*"
+
+    def test_links_without_body(self) -> None:
+        event = Event(source="s", title="t", links=[("A", "u1"), ("B", "u2")])
+        assert compose_compact(event, PLAIN, 2000) == "*t*\nA u1 · B u2"
+
+    def test_a_long_body_is_cut_and_keeps_its_links(self) -> None:
+        event = Event(source="s", title="t", body="x" * 500, links=[("M", "u")])
+        text = compose_compact(event, DOUBLING, 120)
+        assert utf16_len(text) <= 120
+        assert ELLIPSIS in text
+        assert text.endswith(FOOTER_SEPARATOR + "u")

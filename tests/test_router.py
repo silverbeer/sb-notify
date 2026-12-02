@@ -879,3 +879,43 @@ class TestFailOpen:
         caplog.set_level(logging.DEBUG, logger="sb_notify")
         assert send(guarded(), state=store, dedupe_key="k").delivered
         assert "state store memory unavailable" in caplog.text
+
+
+class CompactStub(StubSink):
+    """Records whether the router asked for the compact layout."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.compact: list[bool] = []
+
+    def send_event(  # type: ignore[override]
+        self, destination: str, event: Event, *, compact: bool = False
+    ) -> DeliveryResult:
+        self.compact.append(compact)
+        return super().send_event(destination, event)
+
+
+class TestSinkFormat:
+    """`format = "compact"` on a sink reaches its send (SB-1960)."""
+
+    def _config(self, layout: str) -> Config:
+        return parse_config(
+            {
+                "sinks": {"a": {"type": "stub-a", "destination_env": "SB_A", "format": layout}},
+                "routes": [{"sinks": ["a"]}],
+            }
+        )
+
+    def test_compact_sink_sends_compact(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        a = CompactStub()
+        stubs(monkeypatch, a=a)
+        assert send(self._config("compact")).status is NotifyStatus.DELIVERED
+        assert a.compact == [True]
+
+    def test_full_sink_calls_send_event_as_before(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The plain StubSink's send_event takes no `compact`: a full sink must
+        # not pass it, so subclasses written before 0.3.0 keep working.
+        a = StubSink()
+        stubs(monkeypatch, a=a)
+        assert send(self._config("full")).status is NotifyStatus.DELIVERED
+        assert len(a.sent) == 1

@@ -216,6 +216,13 @@ class Sink(ABC):
     def format_event(self, event: Event) -> str:
         """The event as this platform's markup, escaped and within `message_limit`."""
 
+    def format_compact(self, event: Event) -> str:
+        """The event as a two-line feed item (`format = "compact"`).
+
+        Platforms without a compact layout send the full one.
+        """
+        return self.format_event(event)
+
     def send(self, destination: str, content: str) -> DeliveryResult:
         """Deliver plain text; the sink escapes it so it shows literally.
 
@@ -223,9 +230,14 @@ class Sink(ABC):
         """
         return self._guarded(lambda: self._deliver(destination, content))
 
-    def send_event(self, destination: str, event: Event) -> DeliveryResult:
-        """Deliver `format_event(event)` as markup. Same errors as `send`."""
-        text = self.format_event(event)
+    def send_event(
+        self, destination: str, event: Event, *, compact: bool = False
+    ) -> DeliveryResult:
+        """Deliver `format_event(event)` as markup. Same errors as `send`.
+
+        `compact` sends `format_compact(event)` instead.
+        """
+        text = self.format_compact(event) if compact else self.format_event(event)
         return self._guarded(lambda: self._deliver_formatted(destination, text))
 
     def send_in_thread(

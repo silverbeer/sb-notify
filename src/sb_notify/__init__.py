@@ -68,7 +68,7 @@ __all__ = [
     "notify",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # Library convention: the host app decides where logs go. Without this, a
 # failed send with no logging configured hits Python's last-resort handler

@@ -13,6 +13,13 @@ platform lays an event out the same way:
 
     source · kind
 
+`compose_compact` is the layout for a feed people read, not an alert an
+operator acts on (a sink with `format = "compact"`): no marker, no footer,
+and the links on the body's last line:
+
+    *title*
+    body · link · link
+
 Limits are measured in UTF-16 code units, which is how Telegram and Discord
 count, so an emoji marker costs what the platform says it costs.
 """
@@ -96,6 +103,33 @@ def compose(event: Event, style: Style, limit: int) -> str:
         sections.append("\n".join(links))
     sections.append(footer)
     return "\n\n".join(sections)
+
+
+def compose_compact(event: Event, style: Style, limit: int) -> str:
+    """The event as a two-line feed item, at most `limit` UTF-16 units.
+
+    Same title, escaping and truncation rules as `compose`, without the level
+    marker or the footer. Links follow the body on its last line, separated
+    by `FOOTER_SEPARATOR`; a link that cannot fit is dropped whole.
+    """
+    title = truncate(" ".join(event.title.split()), TITLE_MAX)
+    header = style.bold(style.escape(title))
+    used = utf16_len(header)
+
+    links: list[str] = []
+    for label, url in event.links:
+        line = style.link(label, url)
+        cost = utf16_len(line) + utf16_len(FOOTER_SEPARATOR)
+        if used + 1 + cost <= limit:
+            links.append(line)
+            used += cost
+
+    body = ""
+    budget = limit - used - 1
+    if event.body and event.body.strip() and budget > utf16_len(ELLIPSIS):
+        body = _fit(event.body.strip(), budget, style.escape)
+    second = FOOTER_SEPARATOR.join([body, *links] if body else links)
+    return f"{header}\n{second}" if second else header
 
 
 def footer_text(event: Event) -> str:

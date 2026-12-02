@@ -163,6 +163,10 @@ class TestValidation:
                 {"sinks": {"a": {"type": "slack", "destination_env": "X", "url": "u"}}},
                 r"unknown key in \[sinks.a\]: url",
             ),
+            (
+                {"sinks": {"a": {"type": "slack", "destination_env": "X", "format": "tiny"}}},
+                "sinks.a.format must be one of full, compact",
+            ),
             ({"routes": {}}, "routes must be an array"),
             ({"routes": ["x"]}, r"routes\[1\] must be a table"),
             ({"routes": [{"sinks": ["nope"]}]}, "unknown sink 'nope'"),
@@ -411,3 +415,15 @@ class TestDedupeAndRateLimit:
     def test_errors(self, data: dict[str, Any], message: str) -> None:
         with pytest.raises(ConfigError, match=message):
             parse_config(data)
+
+
+class TestSinkFormat:
+    def test_full_by_default(self) -> None:
+        config = parse_config({"sinks": _sinks(a="slack")})
+        assert config.sinks["a"].format == "full"
+
+    def test_compact(self) -> None:
+        config = parse_config(
+            {"sinks": {"a": {"type": "discord", "destination_env": "X", "format": "compact"}}}
+        )
+        assert config.sinks["a"].format == "compact"

@@ -5,6 +5,7 @@ routing config decides whether it goes to Slack, Discord, Telegram or email.
 
 ```python
 from sb_notify import notify
+
 notify(source="jt", kind="jt.disk", level="warn", title="Disk 91.5% used")
 ```
 
@@ -60,6 +61,24 @@ Sink types and the environment each needs (besides its destination):
 | `discord` | webhook URL | none |
 | `telegram` | chat id or `@channel` | `TELEGRAM_BOT_TOKEN` |
 | `email` | address(es), comma-separated | `RESEND_API_KEY`, `SB_NOTIFY_EMAIL_FROM` (sender on a Resend-verified domain) |
+
+A sink may set `format = "compact"` for a feed people read rather than an
+alert someone acts on, such as tournament scores in a Discord channel. Events
+there are two lines: no level marker, no `source · kind` footer, and the links
+on the body's line. The default, `"full"`, is the alert layout. Discord, Slack
+and Telegram have a compact layout; email always sends the full one.
+
+```toml
+[sinks.discord-scores]
+type = "discord"
+destination_env = "SB_NOTIFY_DISCORD_SCORES_WEBHOOK"
+format = "compact"
+```
+
+```
+**Queen City Mutiny FC Academy 0–5 IFA Academy**
+U17 · Showcase · Group 12 · [Match](https://missingtable.com/?matchId=42)
+```
 
 Email goes through Resend. On the free plan (100 a day, 3,000 a month, one
 per recipient) a quota-exceeded answer is final and is not retried.
@@ -307,6 +326,7 @@ op run --env-file=$HOME/.config/sb-notify/op.env -- sb-notify check
 ## Changelog
 
 - **0.2.0**: per-route quiet-hours opt-out (`quiet_hours = false` on a route).
+- **0.3.0**: `format = "compact"` on a sink: a two-line feed item for community channels.
 - **0.1.0**: initial release: routed alerts, direct send, CLI, dedupe and rate
   limits, quiet hours with digest.
 

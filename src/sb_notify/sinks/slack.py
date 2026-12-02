@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import ClassVar
 
 from sb_notify.event import Event
-from sb_notify.formatting import Style, compose
+from sb_notify.formatting import Style, compose, compose_compact
 from sb_notify.sinks.base import DeliveryResult, Sink
 
 # Slack parses <...> as links and mentions, so text containing "<!channel>"
@@ -46,6 +46,9 @@ class SlackSink(Sink):
 
     def format_event(self, event: Event) -> str:
         return compose(event, STYLE, self.message_limit)
+
+    def format_compact(self, event: Event) -> str:
+        return compose_compact(event, STYLE, self.message_limit)
 
     def _deliver(self, destination: str, content: str) -> DeliveryResult:
         # mrkdwn off: plain text shows literally, "*" and "_" included.
