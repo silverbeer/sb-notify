@@ -134,6 +134,7 @@ def encode_event(event: Event) -> str:
             "dedupe_key": event.dedupe_key,
             "links": [list(link) for link in event.links],
             "tags": dict(event.tags),
+            "highlight": event.highlight,
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -154,6 +155,7 @@ def decode_event(text: str) -> Event:
         dedupe_key=data.get("dedupe_key"),
         links=tuple((label, url) for label, url in data.get("links", [])),
         tags=data.get("tags", {}),
+        highlight=data.get("highlight"),
     )
 
 

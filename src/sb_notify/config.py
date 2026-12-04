@@ -57,7 +57,7 @@ _TOP_LEVEL = frozenset(
     {"sinks", "routes", "defaults", "dedupe", "rate_limit", "state", "quiet_hours"}
 )
 _SINK_KEYS = frozenset({"type", "destination_env", "format"})
-SINK_FORMATS = ("full", "compact")
+SINK_FORMATS = ("full", "compact", "feed")
 _ROUTE_KEYS = frozenset({"match", "sinks", "continue", "dedupe_window", "quiet_hours"})
 _MATCH_LISTS = ("kind", "level", "source")
 _MATCH_KEYS = frozenset({*_MATCH_LISTS, "tags"})
@@ -87,7 +87,9 @@ class SinkConfig:
     """One named sink: a platform plus the env var holding its destination.
 
     `format` is how routed events are laid out there: "full" (marker, title,
-    body, links, footer) or "compact" (title, then body and links on one line).
+    body, links, footer), "compact" (title, then body and links on one line) or
+    "feed" (compact, with the title's highlight boxed, the body small and a gap
+    after each post; compact where the platform has no feed layout).
     """
 
     name: str

@@ -80,6 +80,24 @@ format = "compact"
 U17 · Showcase · Group 12 · [Match](https://missingtable.com/?matchId=42)
 ```
 
+`format = "feed"` is for a channel where posts arrive in bursts. On Discord
+the title is plain with the event's `highlight` (a part of the title, such as
+the score) in a code box, the body is small grey subtext, and an empty line
+follows each post so posts that arrive together stay apart. Other platforms
+send the compact layout.
+
+```python
+notify(source="mt-backend", kind="mt.match_final",
+       title="⚽ IFA Academy 4–0 OV Toros", highlight="4–0",
+       body="U17 AD · Showcase · Group 45", links=[("Match", url)])
+```
+
+```
+⚽ IFA Academy `4–0` OV Toros
+-# U17 AD · Showcase · Group 45 · [Match](https://missingtable.com/?matchId=42)
+<zero-width space: the gap>
+```
+
 Email goes through Resend. On the free plan (100 a day, 3,000 a month, one
 per recipient) a quota-exceeded answer is final and is not retried.
 
@@ -119,8 +137,8 @@ from sb_notify import notify
 result = notify(source="jt", kind="jt.disk", level="warn", title="Disk 91.5% used")
 notify(source="mt-backend", kind="mt.invite_request", level="info", title="New invite request")
 
-result.status    # NotifyStatus.DELIVERED, FAILED, UNROUTED, SUPPRESSED or HELD
-result.reason    # SuppressReason.DUPLICATE or RATE_LIMITED when suppressed
+result.status  # NotifyStatus.DELIVERED, FAILED, UNROUTED, SUPPRESSED or HELD
+result.reason  # SuppressReason.DUPLICATE or RATE_LIMITED when suppressed
 result.held_until  # "07:00 America/New_York" when held for quiet hours
 result.outcomes  # per sink: delivered, held, attempts, safe error text
 ```
@@ -327,6 +345,7 @@ op run --env-file=$HOME/.config/sb-notify/op.env -- sb-notify check
 
 - **0.2.0**: per-route quiet-hours opt-out (`quiet_hours = false` on a route).
 - **0.3.0**: `format = "compact"` on a sink: a two-line feed item for community channels.
+- **0.4.0**: `format = "feed"` and `Event.highlight`: a compact item for a busy feed, with the highlight boxed, the body small and a gap after each post (Discord; other platforms send compact).
 - **0.1.0**: initial release: routed alerts, direct send, CLI, dedupe and rate
   limits, quiet hours with digest.
 

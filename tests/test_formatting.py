@@ -3,12 +3,14 @@ from __future__ import annotations
 from sb_notify import Event, Level
 from sb_notify.formatting import (
     ELLIPSIS,
+    FEED_SPACER,
     FOOTER_SEPARATOR,
     LEVEL_MARKERS,
     TITLE_MAX,
     Style,
     compose,
     compose_compact,
+    compose_feed,
     defang_mentions,
     footer_text,
     truncate,
@@ -159,3 +161,60 @@ class TestComposeCompact:
         assert utf16_len(text) <= 120
         assert ELLIPSIS in text
         assert text.endswith(FOOTER_SEPARATOR + "u")
+
+
+# A feed style: [code] boxes, "~ " marks a subtext line (SB-2010).
+FEED = Style(
+    escape=lambda s: s,
+    bold=lambda s: f"*{s}*",
+    link=lambda label, url: f"{label} {url}",
+    code=lambda s: None if "!" in s else f"[{s}]",
+    subtext=lambda s: f"~ {s}",
+)
+
+
+class TestComposeFeed:
+    EVENT = Event(
+        source="mt-backend",
+        title="Home 4\u20130 Away",
+        highlight="4\u20130",
+        body="U17 AD \u00b7 Showcase",
+        links=[("Match", "u")],
+    )
+
+    def test_plain_title_boxed_highlight_small_body_then_a_gap(self) -> None:
+        assert compose_feed(self.EVENT, FEED, 2000) == (
+            f"Home [4\u20130] Away\n~ U17 AD \u00b7 Showcase \u00b7 Match u\n{FEED_SPACER}"
+        )
+
+    def test_every_body_line_is_small_and_links_end_the_last(self) -> None:
+        event = Event(source="s", title="t", body="one\ntwo", links=[("M", "u")])
+        assert compose_feed(event, FEED, 2000) == f"t\n~ one\n~ two \u00b7 M u\n{FEED_SPACER}"
+
+    def test_no_highlight_no_body_no_links(self) -> None:
+        assert compose_feed(Event(source="s", title="t"), FEED, 2000) == f"t\n{FEED_SPACER}"
+
+    def test_links_alone(self) -> None:
+        event = Event(source="s", title="t", links=[("M", "u")])
+        assert compose_feed(event, FEED, 2000) == f"t\n~ M u\n{FEED_SPACER}"
+
+    def test_a_highlight_the_style_cannot_box_shows_plain(self) -> None:
+        event = Event(source="s", title="a 1!2 b", highlight="1!2")
+        assert compose_feed(event, FEED, 2000) == f"a 1!2 b\n{FEED_SPACER}"
+
+    def test_a_cut_title_drops_the_box(self) -> None:
+        title = "x" * TITLE_MAX + " 9"
+        event = Event(source="s", title=title, highlight="9")
+        text = compose_feed(event, FEED, 2000)
+        assert "[" not in text
+        assert text.startswith("x" * 10)
+
+    def test_a_long_body_is_cut_and_keeps_its_links(self) -> None:
+        event = Event(source="s", title="t", body="y" * 500, links=[("M", "u")])
+        text = compose_feed(event, FEED, 120)
+        assert utf16_len(text) <= 120
+        assert ELLIPSIS in text
+        assert text.endswith(f"M u\n{FEED_SPACER}")
+
+    def test_a_style_without_feed_markup_gets_compact(self) -> None:
+        assert compose_feed(self.EVENT, PLAIN, 2000) == compose_compact(self.EVENT, PLAIN, 2000)

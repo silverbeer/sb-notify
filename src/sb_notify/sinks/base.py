@@ -223,6 +223,13 @@ class Sink(ABC):
         """
         return self.format_event(event)
 
+    def format_feed(self, event: Event) -> str:
+        """The event as a spaced feed item (`format = "feed"`).
+
+        Platforms without a feed layout send the compact one.
+        """
+        return self.format_compact(event)
+
     def send(self, destination: str, content: str) -> DeliveryResult:
         """Deliver plain text; the sink escapes it so it shows literally.
 
@@ -231,13 +238,21 @@ class Sink(ABC):
         return self._guarded(lambda: self._deliver(destination, content))
 
     def send_event(
-        self, destination: str, event: Event, *, compact: bool = False
+        self, destination: str, event: Event, *, compact: bool = False, layout: str | None = None
     ) -> DeliveryResult:
         """Deliver `format_event(event)` as markup. Same errors as `send`.
 
-        `compact` sends `format_compact(event)` instead.
+        `layout` is a sink format: "compact" sends `format_compact(event)`,
+        "feed" `format_feed(event)`. `compact=True` is the older spelling of
+        `layout="compact"`.
         """
-        text = self.format_compact(event) if compact else self.format_event(event)
+        layout = layout or ("compact" if compact else "full")
+        if layout == "feed":
+            text = self.format_feed(event)
+        elif layout == "compact":
+            text = self.format_compact(event)
+        else:
+            text = self.format_event(event)
         return self._guarded(lambda: self._deliver_formatted(destination, text))
 
     def send_in_thread(

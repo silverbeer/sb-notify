@@ -74,6 +74,9 @@ class Event:
     links: tuple[tuple[str, str], ...] = ()
     # Not hashed: a mapping has no hash. Events still compare by tags.
     tags: Mapping[str, str] = field(default_factory=dict, hash=False)
+    # A span of `title` a feed layout shows boxed, such as the score "4-0" in
+    # "IFA 4-0 NEFC". Every other layout ignores it.
+    highlight: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.source, str) or not self.source.strip():
@@ -82,6 +85,11 @@ class Event:
             raise ValueError("Event title must be a non-empty string")
         if self.kind is not None and not re.fullmatch(KIND_PATTERN, self.kind, flags=re.ASCII):
             raise ValueError("Event kind must be a dotted identifier, e.g. 'mt.invite_request'")
+        if self.highlight is not None:
+            highlight = " ".join(str(self.highlight).split())
+            if not highlight or highlight not in " ".join(self.title.split()):
+                raise ValueError("Event highlight must be a non-empty part of the title")
+            object.__setattr__(self, "highlight", highlight)
         object.__setattr__(self, "level", Level(self.level))
         object.__setattr__(self, "links", _links(self.links))
         object.__setattr__(self, "tags", MappingProxyType(dict(self.tags)))

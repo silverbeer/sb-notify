@@ -165,7 +165,7 @@ class TestValidation:
             ),
             (
                 {"sinks": {"a": {"type": "slack", "destination_env": "X", "format": "tiny"}}},
-                "sinks.a.format must be one of full, compact",
+                "sinks.a.format must be one of full, compact, feed",
             ),
             ({"routes": {}}, "routes must be an array"),
             ({"routes": ["x"]}, r"routes\[1\] must be a table"),

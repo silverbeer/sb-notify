@@ -652,7 +652,8 @@ def test_roundtrip_codec() -> None:
 
     event = Event(
         source="s",
-        title="t \u00e9",
+        title="t \u00e9 1-0",
+        highlight="1-0",
         level="error",
         kind="a.b",
         body="b",
