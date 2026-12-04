@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 import httpx
 
 from sb_notify.event import Event
-from sb_notify.formatting import Style, compose, compose_compact, defang_mentions
+from sb_notify.formatting import Style, compose, compose_compact, compose_feed, defang_mentions
 from sb_notify.sinks.base import Capability, DeliveryResult, Sink
 
 # Inline markup, plus "[" "]" so text cannot make a masked link that shows one
@@ -34,7 +34,21 @@ def _link(label: str, url: str) -> str:
     return f"[{escape(label)}]({url})"
 
 
-STYLE = Style(escape=escape, bold=lambda text: f"**{text}**", link=_link)
+def _code(text: str) -> str | None:
+    """Inline code, which shows its text literally; None if it holds a backtick."""
+    if "`" in text or not text.strip():
+        return None
+    return f"`{defang_mentions(text)}`"
+
+
+STYLE = Style(
+    escape=escape,
+    bold=lambda text: f"**{text}**",
+    link=_link,
+    code=_code,
+    # Discord's small grey "subtext" line.
+    subtext=lambda text: f"-# {text}",
+)
 
 
 class DiscordSink(Sink):
@@ -51,6 +65,9 @@ class DiscordSink(Sink):
 
     def format_compact(self, event: Event) -> str:
         return compose_compact(event, STYLE, self.message_limit)
+
+    def format_feed(self, event: Event) -> str:
+        return compose_feed(event, STYLE, self.message_limit)
 
     def _deliver(self, destination: str, content: str) -> DeliveryResult:
         # Discord-flavored markdown is permissive, so plain text goes as-is.

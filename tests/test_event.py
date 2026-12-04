@@ -96,3 +96,21 @@ class TestEvent:
     def test_rejects_bad_links(self, links: object) -> None:
         with pytest.raises(ValueError):
             Event(source="s", title="t", links=links)  # type: ignore[arg-type]
+
+
+class TestHighlight:
+    def test_a_part_of_the_title(self) -> None:
+        event = Event(source="s", title="IFA 4\u20130 NEFC", highlight="4\u20130")
+        assert event.highlight == "4\u20130"
+
+    def test_whitespace_is_normalized_like_the_title(self) -> None:
+        event = Event(source="s", title="a  1 - 0   b", highlight=" 1  -  0 ")
+        assert event.highlight == "1 - 0"
+
+    @pytest.mark.parametrize("highlight", ["", "  ", "9-9"])
+    def test_not_in_the_title_is_refused(self, highlight: str) -> None:
+        with pytest.raises(ValueError, match="highlight"):
+            Event(source="s", title="IFA 4-0 NEFC", highlight=highlight)
+
+    def test_defaults_to_none(self) -> None:
+        assert Event(source="s", title="t").highlight is None

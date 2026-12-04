@@ -912,6 +912,20 @@ class TestSinkFormat:
         assert send(self._config("compact")).status is NotifyStatus.DELIVERED
         assert a.compact == [True]
 
+    def test_feed_sink_sends_feed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        a = StubSink()
+        layouts: list[str | None] = []
+        original = a.send_event
+
+        def record(destination: str, event: Event, **kwargs: object) -> DeliveryResult:
+            layouts.append(kwargs.get("layout"))  # type: ignore[arg-type]
+            return original(destination, event)
+
+        a.send_event = record  # type: ignore[method-assign]
+        stubs(monkeypatch, a=a)
+        assert send(self._config("feed")).status is NotifyStatus.DELIVERED
+        assert layouts == ["feed"]
+
     def test_full_sink_calls_send_event_as_before(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # The plain StubSink's send_event takes no `compact`: a full sink must
         # not pass it, so subclasses written before 0.3.0 keep working.

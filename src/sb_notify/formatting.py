@@ -20,6 +20,15 @@ and the links on the body's last line:
     *title*
     body · link · link
 
+`compose_feed` is the compact layout for a fast-moving feed (`format =
+"feed"`), on platforms whose `Style` has `code` and `subtext`: the title
+plain with its `highlight` boxed, the body small, and an empty line after it
+so posts that arrive together stay apart:
+
+    title with `highlight`
+    -# body · link
+    <zero-width space>
+
 Limits are measured in UTF-16 code units, which is how Telegram and Discord
 count, so an emoji marker costs what the platform says it costs.
 """
@@ -27,7 +36,7 @@ count, so an emoji marker costs what the platform says it costs.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sb_notify.event import Event, Level
 
@@ -42,6 +51,9 @@ ELLIPSIS = "…"
 # A title is one line; past this it is a body, so it is cut regardless of limit.
 TITLE_MAX = 256
 FOOTER_SEPARATOR = " · "
+# A line with only a zero-width space: chat apps trim blank lines at the end of
+# a message, but keep this one, so it shows as a gap before the next post.
+FEED_SPACER = "\u200b"
 
 
 def utf16_len(text: str) -> int:
@@ -71,6 +83,10 @@ class Style:
     escape: Callable[[str], str]
     bold: Callable[[str], str]
     link: Callable[[str, str], str]
+    # Feed layout only; a platform without them gets the compact layout.
+    # `code` returns None when it cannot box this text literally.
+    code: Callable[[str], str | None] | None = field(default=None)
+    subtext: Callable[[str], str] | None = field(default=None)
 
 
 def compose(event: Event, style: Style, limit: int) -> str:
@@ -130,6 +146,50 @@ def compose_compact(event: Event, style: Style, limit: int) -> str:
         body = _fit(event.body.strip(), budget, style.escape)
     second = FOOTER_SEPARATOR.join([body, *links] if body else links)
     return f"{header}\n{second}" if second else header
+
+
+def compose_feed(event: Event, style: Style, limit: int) -> str:
+    """The event as a spaced feed item, at most `limit` UTF-16 units.
+
+    The title is plain, not bold, with its `highlight` boxed by `style.code`;
+    each body line goes through `style.subtext`, links on the last one. A
+    title cut to `TITLE_MAX`, or a highlight `code` cannot box, is shown
+    without the box. Falls back to `compose_compact` when the style has no
+    `code` or `subtext`.
+    """
+    if style.code is None or style.subtext is None:
+        return compose_compact(event, style, limit)
+    title = truncate(" ".join(event.title.split()), TITLE_MAX)
+    header = style.escape(title)
+    if event.highlight and event.highlight in title:
+        boxed = style.code(event.highlight)
+        if boxed is not None:
+            before, _, after = title.partition(event.highlight)
+            header = f"{style.escape(before)}{boxed}{style.escape(after)}"
+
+    body_lines = event.body.strip().splitlines() if event.body and event.body.strip() else []
+    prefix = utf16_len(style.subtext(""))
+    # Header, each line's subtext marker and newline, the spacer line.
+    used = utf16_len(header) + (prefix + 1) * max(len(body_lines), 1) + 1 + utf16_len(FEED_SPACER)
+
+    links: list[str] = []
+    for label, url in event.links:
+        line = style.link(label, url)
+        cost = utf16_len(line) + utf16_len(FOOTER_SEPARATOR)
+        if used + cost <= limit:
+            links.append(line)
+            used += cost
+
+    lines: list[str] = []
+    budget = limit - used
+    if body_lines and budget > utf16_len(ELLIPSIS):
+        # Fitted as one text so a cut lands at the end, never mid-escape.
+        fitted = _fit("\n".join(line.strip() for line in body_lines), budget, style.escape)
+        lines = fitted.split("\n")
+    if links:
+        last = FOOTER_SEPARATOR.join([lines.pop(), *links] if lines else links)
+        lines.append(last)
+    return "\n".join([header, *(style.subtext(line) for line in lines), FEED_SPACER])
 
 
 def footer_text(event: Event) -> str:

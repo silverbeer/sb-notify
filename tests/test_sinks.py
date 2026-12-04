@@ -516,3 +516,42 @@ class TestCompactLayout:
     def test_email_keeps_the_full_layout(self) -> None:
         sink = EmailSink()
         assert sink.format_compact(self.EVENT) == sink.format_event(self.EVENT)
+
+
+class TestFeedLayout:
+    """`format = "feed"` (SB-2010): boxed score, small details, a gap after."""
+
+    EVENT = Event(
+        source="mt-backend",
+        kind="mt.match_final",
+        title="\u26bd IFA Academy 4\u20130 OV Toros",
+        highlight="4\u20130",
+        body="U17 AD \u00b7 Showcase \u00b7 Group 45",
+        links=[("Match", "https://missingtable.com/?matchId=42")],
+    )
+
+    def test_discord(self) -> None:
+        assert DiscordSink().format_feed(self.EVENT) == (
+            "\u26bd IFA Academy `4\u20130` OV Toros\n"
+            "-# U17 AD \u00b7 Showcase \u00b7 Group 45 \u00b7 [Match](https://missingtable.com/?matchId=42)\n"
+            "\u200b"
+        )
+
+    def test_discord_escapes_names_around_the_box(self) -> None:
+        event = Event(source="s", title="*A* 1-0 @everyone", highlight="1-0")
+        assert DiscordSink().format_feed(event) == "\\*A\\* `1-0` @\u200beveryone\n\u200b"
+
+    def test_a_backtick_in_the_highlight_is_not_boxed(self) -> None:
+        event = Event(source="s", title="A 1`0 B", highlight="1`0")
+        assert DiscordSink().format_feed(event) == "A 1\\`0 B\n\u200b"
+
+    @pytest.mark.parametrize("sink", [SlackSink(), TelegramSink()])
+    def test_other_platforms_send_compact(self, sink: object) -> None:
+        assert sink.format_feed(self.EVENT) == sink.format_compact(self.EVENT)  # type: ignore[attr-defined]
+
+    def test_send_event_layout_feed(self) -> None:
+        sink = DiscordSink()
+        sent: list[str] = []
+        sink._deliver_formatted = lambda destination, text: sent.append(text)  # type: ignore[method-assign]
+        sink.send_event("https://discord.com/api/webhooks/1/x", self.EVENT, layout="feed")
+        assert sent == [sink.format_feed(self.EVENT)]

@@ -498,7 +498,10 @@ def _deliver(
     while True:
         attempt += 1
         try:
-            if sink_config.format == "compact":
+            if sink_config.format == "feed":
+                sink.send_event(destination, event, layout="feed")
+            elif sink_config.format == "compact":
+                # `compact=` as 0.3.0 sent it: overrides written for it keep working.
                 sink.send_event(destination, event, compact=True)
             else:
                 # Positional only: subclasses that override send_event keep working.
