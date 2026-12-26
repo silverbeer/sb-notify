@@ -32,7 +32,7 @@ sb-notify send --source jt --level warn --title "Disk 91.5% used" --dedupe-key j
 
 ## Non-goals
 
-- **Interactive bots.** Slack MOTW approval buttons, the gatekeeper approve/reject flow, po-chat and todo's Telegram bot read replies. Their *inbound* handling stays as it is. Any outbound-only message they send moves to sb-notify.
+- **Interactive bots, inbound.** Slack MOTW approval buttons, the gatekeeper approve/reject flow, po-chat and todo's Telegram bot read replies. Their *inbound* handling stays as it is. The *outbound* half is here: an event's `actions` are drawn as buttons per platform (SB-2322), and a callback button carries `action_id|payload` so whatever receives the press needs no sb-notify state to read it. A shared receiver that turns presses into events is a separate piece (SB-2323).
 - **Per-tenant product routing.** Which club gets which message stays in missing-table's dispatcher, and so does push (FCM, APNs, web push). MT delivers its chat messages through sb-notify's direct-send layer.
 - **Replacing Grafana alerting.** Metric and log alerts stay in Grafana (`sb-observability`). sb-notify is for events code already knows about.
 - **Guaranteed delivery or a message queue.** v1 is best effort with retries. No broker. The only queue is the quiet-hours outbox, which holds events for one night (see "Quiet hours").

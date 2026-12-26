@@ -23,6 +23,7 @@ from sb_notify import Event, Level
 from sb_notify.formatting import LEVEL_MARKERS
 from sb_notify.sinks import discord, email, slack, telegram
 from sb_notify.sinks.base import (
+    Capability,
     DeliveryError,
     DeliveryResult,
     InvalidDestinationError,
@@ -92,7 +93,7 @@ class TestSlack:
         assert SlackSink().format_event(event).endswith("\n\na&lt;b&gt;&amp;c · jt.disk")
 
     def test_does_not_claim_threads(self) -> None:
-        assert SlackSink().capabilities == frozenset()
+        assert Capability.THREADS not in SlackSink().capabilities
 
 
 class TestDiscord:
@@ -310,7 +311,7 @@ class TestTelegram:
         assert TelegramSink().format_event(event).endswith("\n\ncycle\\-runner · jt\\.disk")
 
     def test_has_no_threads(self) -> None:
-        assert TelegramSink().capabilities == frozenset()
+        assert Capability.THREADS not in TelegramSink().capabilities
 
 
 RESEND_OK = httpx.Response(200, json={"id": "email-id-1"})

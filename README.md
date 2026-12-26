@@ -23,7 +23,9 @@ sb-notify send --source jt --kind jt.disk --level warn --title "Disk 91.5% used"
   channel, applies dedupe, rate limits and quiet hours.
 - **Direct send**: the same channel adapters for app-owned destinations (a
   club's Discord webhook), with no routing.
-- **Send-only.** Interactive bots (buttons, replies) are out of scope.
+- **Buttons out, presses in elsewhere.** An event can carry follow-up buttons
+  (`actions`), drawn per platform. Receiving a press is a separate, resident
+  receiver (SB-2323); sending stays a plain function call.
 - **Org-neutral.** No destinations or org names in code: everything specific
   lives in config and environment variables.
 
@@ -121,6 +123,31 @@ notify(
     message_format="html",
 )
 ```
+
+Follow-up buttons go in `actions`. A callback button carries its
+`action_id` and `payload` back when pressed (`trd.run|NFLX`, 64 bytes at most,
+Telegram's limit; `parse_callback_data` splits it again); a `url` button opens
+a link. Telegram draws an inline keyboard, Slack a Block Kit actions block.
+Discord and email have no buttons: a url action becomes a link there and a
+callback action is left out, with a log line.
+
+```python
+from sb_notify import Action
+
+notify(
+    source="trd",
+    kind="trd.target",
+    title="NFLX hit its target",
+    actions=[
+        Action("Let it run", action_id="trd.run", payload="NFLX", style="primary"),
+        Action("Sell", action_id="trd.sell", payload="NFLX", style="danger"),
+        Action("Chart", url="https://example.com/chart/NFLX"),
+    ],
+)
+```
+
+Pressing a button needs something listening: a bot polling Telegram for
+callback queries, a Slack app with interactivity. sb-notify only sends.
 
 Email goes through Resend. On the free plan (100 a day, 3,000 a month, one
 per recipient) a quota-exceeded answer is final and is not retried.
