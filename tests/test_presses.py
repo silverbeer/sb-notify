@@ -205,6 +205,15 @@ class TestReceiveTelegram:
         assert self._receive({"update_id": 1, "message": {"text": "hi"}}, recorder) is None
         assert recorder.requests == []
 
+    def test_a_show_only_handler_keeps_its_buttons(self) -> None:
+        recorder = answer(OK)
+        dispatcher = Dispatcher()
+        dispatcher.on("trd.dots", lambda p: "sent", allowed_users=[OWNER], settle=False)
+        sink = TelegramSink(transport=recorder.transport)
+        result = receive_telegram(_update(data="trd.dots"), dispatcher, sink)
+        assert result is not None and result.outcome is Outcome.DONE and not result.settle
+        assert [method for method, _ in _calls(recorder)] == ["answerCallbackQuery"]
+
     def test_no_message_means_no_settling(self) -> None:
         recorder = answer(OK)
         update = _update()

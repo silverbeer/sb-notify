@@ -66,6 +66,8 @@ class Result:
     outcome: Outcome
     # What to show the person who pressed: the handler's line, or a stock one.
     text: str
+    # Whether the message's buttons should become one settled button.
+    settle: bool = False
 
 
 Handler = Callable[[Press], str | None]
@@ -82,6 +84,7 @@ class _Route:
     prefix: str
     handler: Handler
     allowed_users: frozenset[str]
+    settle: bool
 
 
 class Dispatcher:
@@ -92,19 +95,29 @@ class Dispatcher:
     numeric user ids, as strings: a username can be changed and re-registered,
     so it is not identity. It is checked before the handler runs or the
     payload is read.
+
+    `settle=False` is for a button that only shows something (a report, a
+    list): it can be pressed again, so its buttons stay.
     """
 
     def __init__(self) -> None:
         self._routes: list[_Route] = []
 
-    def on(self, prefix: str, handler: Handler, *, allowed_users: Iterable[str | int]) -> None:
+    def on(
+        self,
+        prefix: str,
+        handler: Handler,
+        *,
+        allowed_users: Iterable[str | int],
+        settle: bool = True,
+    ) -> None:
         parse_callback_data(prefix)  # the same dotted-identifier rule as action_id
         allowed = frozenset(str(user) for user in allowed_users)
         if not allowed:
             raise ValueError(f"handler for {prefix!r} allows nobody")
         if any(route.prefix == prefix for route in self._routes):
             raise ValueError(f"a handler for {prefix!r} is already registered")
-        self._routes.append(_Route(prefix, handler, allowed))
+        self._routes.append(_Route(prefix, handler, allowed, settle))
 
     def _route(self, action_id: str) -> _Route | None:
         matches = [
@@ -135,7 +148,7 @@ class Dispatcher:
             # The type only: an app's exception text can hold anything.
             logger.error("handler for %s failed: %s", press.action_id, type(exc).__name__)
             return Result(Outcome.FAILED, FAILED_TEXT)
-        return Result(Outcome.DONE, text or DONE_TEXT)
+        return Result(Outcome.DONE, text or DONE_TEXT, settle=route.settle)
 
 
 def _ref(value: object) -> str | None:
@@ -194,9 +207,9 @@ def receive_telegram(
     """Handle one Telegram update if it is a button press; None if it is not.
 
     Then, on Telegram: the press is always answered (the button's spinner
-    stops), with the result as a short notice; a DONE press also turns the
-    message's buttons into one settled button that names the result, so the
-    same action cannot be pressed twice by accident. A refused, unknown or
+    stops), with the result as a short notice; a DONE press of a settling
+    handler also turns the message's buttons into one settled button that
+    names the result, so the same action cannot be pressed twice by accident. A refused, unknown or
     failed press leaves the buttons as they were. A failed answer or edit is
     logged and does not undo the handler's work.
     """
@@ -208,7 +221,7 @@ def receive_telegram(
         sink.answer_press(press.press_ref, result.text)
     except DeliveryError as exc:
         logger.warning("could not answer a Telegram press: %s", exc)
-    if result.outcome is Outcome.DONE and press.chat_id and press.message_ref:
+    if result.settle and press.chat_id and press.message_ref:
         try:
             sink.settle_buttons(press.chat_id, press.message_ref, result.text)
         except DeliveryError as exc:
