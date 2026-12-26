@@ -26,13 +26,10 @@ import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 from sb_notify.event import SETTLED_ACTION, parse_callback_data
 from sb_notify.sinks.base import DeliveryError
-
-if TYPE_CHECKING:
-    from sb_notify.sinks.telegram import TelegramSink
 
 logger = logging.getLogger(__name__)
 
@@ -181,8 +178,18 @@ def telegram_press(update: Mapping[str, Any]) -> Press | None:
     )
 
 
+class PressAnswerer(Protocol):
+    """What `receive_telegram` answers a press through. `TelegramSink` is one;
+    an app with its own Telegram client can be another (raising DeliveryError
+    on a failed call)."""
+
+    def answer_press(self, press_ref: str, text: str | None = None) -> None: ...
+
+    def settle_buttons(self, chat_id: str, message_ref: str, label: str) -> None: ...
+
+
 def receive_telegram(
-    update: Mapping[str, Any], dispatcher: Dispatcher, sink: TelegramSink
+    update: Mapping[str, Any], dispatcher: Dispatcher, sink: PressAnswerer
 ) -> Result | None:
     """Handle one Telegram update if it is a button press; None if it is not.
 
