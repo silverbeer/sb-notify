@@ -113,8 +113,13 @@ tags only. A formatted message past a platform's limit, or HTML Telegram
 refuses to parse, goes as its plain text instead, cut with an ellipsis.
 
 ```python
-notify(source="trd", kind="trd.fill", title="Filled BUY NFLX",
-       message="<b>FILLED</b> BUY NFLX 0.44 @ 64.98", message_format="html")
+notify(
+    source="trd",
+    kind="trd.fill",
+    title="Filled BUY NFLX",
+    message="<b>FILLED</b> BUY NFLX 0.44 @ 64.98",
+    message_format="html",
+)
 ```
 
 Email goes through Resend. On the free plan (100 a day, 3,000 a month, one

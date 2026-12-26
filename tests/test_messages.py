@@ -231,3 +231,23 @@ class TestEmail:
         assert payload["subject"] == "Daily report"
         assert payload["text"] == "line 1\nline <2>"
         assert "&lt;2&gt;" in payload["html"]
+
+
+class TestTelegramToken:
+    def test_an_explicit_token_wins_and_never_leaks(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
+        recorder = answer(OK_BODIES["telegram"])
+        sink = TelegramSink(transport=recorder.transport, token="999:own-token")
+        sink.send_event(TELEGRAM_CHAT, _html())
+        assert "999:own-token" in str(recorder.last.url)
+        failing = TelegramSink(transport=answer(httpx.Response(500)).transport, token="999:own")
+        with pytest.raises(DeliveryError) as raised:
+            failing.send_event(TELEGRAM_CHAT, _html())
+        assert "999:own" not in str(raised.value)
+
+    def test_no_token_anywhere_is_a_config_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sb_notify import NotificationConfigError
+
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
+        with pytest.raises(NotificationConfigError):
+            TelegramSink().check_config()

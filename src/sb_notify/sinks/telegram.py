@@ -45,8 +45,20 @@ class TelegramSink(Sink):
     )
     message_limit: ClassVar[int] = 4096
 
+    def __init__(
+        self, *, transport: httpx.BaseTransport | None = None, token: str | None = None
+    ) -> None:
+        """`token` is for an app that holds its own bot token (direct send);
+        without it the sink reads TELEGRAM_BOT_TOKEN at send time.
+        """
+        super().__init__(transport=transport)
+        self._token = token
+
+    def _bot_token(self) -> str | None:
+        return self._token or os.getenv(TOKEN_ENV)
+
     def check_config(self) -> None:
-        if not os.getenv(TOKEN_ENV):
+        if not self._bot_token():
             raise NotificationConfigError(
                 f"{TOKEN_ENV} is not set: cannot send Telegram notifications."
             )
@@ -87,7 +99,7 @@ class TelegramSink(Sink):
 
     def _send_message(self, payload: dict[str, Any]) -> DeliveryResult:
         self.check_config()
-        url = _API.format(token=os.environ[TOKEN_ENV])
+        url = _API.format(token=self._bot_token())
         data: Any = self._post(url, payload).json()
         if not isinstance(data, dict) or not data.get("ok"):
             raise ProviderError(data if isinstance(data, dict) else {})
