@@ -87,6 +87,9 @@ LABEL_MAX = 75
 MAX_ACTIONS = 25
 # Between action_id and payload in callback data. action_id cannot hold it.
 CALLBACK_SEPARATOR = "|"
+# The action of a button that already did its work (SB-2323): a press on it
+# is answered and goes nowhere.
+SETTLED_ACTION = "sb_notify.settled"
 _URL = re.compile(r"^https?://\S+$")
 
 
