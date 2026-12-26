@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sb_notify.event import Event, Level
+from sb_notify.event import Action, Event, Level
 
 STATE_ENV = "SB_NOTIFY_STATE"
 DEFAULT_STATE_PATH = Path("~/.local/state/sb-notify/state.db")
@@ -137,6 +137,16 @@ def encode_event(event: Event) -> str:
             "highlight": event.highlight,
             "message": event.message,
             "message_format": event.message_format.value,
+            "actions": [
+                {
+                    "label": action.label,
+                    "action_id": action.action_id,
+                    "payload": action.payload,
+                    "url": action.url,
+                    "style": action.style.value,
+                }
+                for action in event.actions
+            ],
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -160,6 +170,7 @@ def decode_event(text: str) -> Event:
         highlight=data.get("highlight"),
         message=data.get("message"),
         message_format=data.get("message_format", "text"),
+        actions=tuple(Action(**action) for action in data.get("actions", [])),
     )
 
 

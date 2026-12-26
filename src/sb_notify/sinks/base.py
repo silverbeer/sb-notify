@@ -23,6 +23,8 @@ declares ClassVars.
 
 from __future__ import annotations
 
+import dataclasses
+import html
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -34,7 +36,7 @@ from typing import Any, ClassVar
 
 import httpx
 
-from sb_notify.event import Event, MessageFormat
+from sb_notify.event import Action, Event, MessageFormat
 from sb_notify.formatting import truncate, utf16_len
 from sb_notify.markup import to_text
 
@@ -43,6 +45,12 @@ class Capability(StrEnum):
     """Optional features a platform supports. Callers degrade when one is absent."""
 
     THREADS = "threads"
+    # Draws Event.actions as buttons (SB-2322). Without it, url actions become
+    # links and callback actions are left out.
+    BUTTONS = "buttons"
+
+
+logger = logging.getLogger(__name__)
 
 
 class NotificationConfigError(RuntimeError):
@@ -154,6 +162,38 @@ class DeliveryResult:
     thread_ref: str | None = None
 
 
+# The buttons of the event being sent, set by `send_event` around a
+# Capability.BUTTONS sink's delivery and read where it builds its request, so
+# every delivery path (layout, pre-rendered, plain-text fallback) carries them
+# without each method growing a parameter that app subclasses would miss.
+_ACTIONS: ContextVar[tuple[Action, ...]] = ContextVar("sb_notify_actions", default=())
+
+
+def current_actions() -> tuple[Action, ...]:
+    """The buttons to attach to the message being sent now; () for none."""
+    return _ACTIONS.get()
+
+
+def without_buttons(event: Event) -> tuple[Event, int]:
+    """The event for a platform with no buttons, and how many actions were
+    left out: url actions join the links (or the end of a pre-rendered
+    message), callback actions are dropped, since they would do nothing.
+    """
+    urls = [(action.label, action.url) for action in event.actions if action.url is not None]
+    dropped = len(event.actions) - len(urls)
+    if event.message is None:
+        return dataclasses.replace(event, links=event.links + tuple(urls), actions=()), dropped
+    message = event.message
+    if urls and event.message_format is MessageFormat.HTML:
+        message += "\n\n" + " · ".join(
+            f'<a href="{html.escape(url)}">{html.escape(label, quote=False)}</a>'
+            for label, url in urls
+        )
+    elif urls:
+        message += "\n\n" + "\n".join(f"{label}: {url}" for label, url in urls)
+    return dataclasses.replace(event, message=message, actions=()), dropped
+
+
 # Set while a sink's own request is in flight, so the log filter below touches
 # only sb-notify's requests and leaves the host application's alone.
 _SENDING: ContextVar[bool] = ContextVar("sb_notify_sending", default=False)
@@ -247,7 +287,28 @@ class Sink(ABC):
         `layout` is a sink format: "compact" sends `format_compact(event)`,
         "feed" `format_feed(event)`. `compact=True` is the older spelling of
         `layout="compact"`.
+
+        `event.actions` go as buttons on a Capability.BUTTONS platform; see
+        `without_buttons` for the rest.
         """
+        if event.actions and Capability.BUTTONS not in self.capabilities:
+            event, dropped = without_buttons(event)
+            if dropped:
+                logger.info(
+                    "%s has no buttons: left out %d action(s) of a %s event",
+                    self.id,
+                    dropped,
+                    event.kind or event.source,
+                )
+        token = _ACTIONS.set(event.actions)
+        try:
+            return self._send_event(destination, event, compact=compact, layout=layout)
+        finally:
+            _ACTIONS.reset(token)
+
+    def _send_event(
+        self, destination: str, event: Event, *, compact: bool, layout: str | None
+    ) -> DeliveryResult:
         if event.message is not None:
             # Pre-rendered (SB-2325): the caller's own words; no layout applies.
             return self._guarded(lambda: self._deliver_message(destination, event))

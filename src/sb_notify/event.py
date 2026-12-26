@@ -69,6 +69,99 @@ class MessageFormat(StrEnum):
     HTML = "html"
 
 
+class ActionStyle(StrEnum):
+    """How a button looks. Slack colours PRIMARY green and DANGER red; Telegram
+    draws every button alike."""
+
+    DEFAULT = "default"
+    PRIMARY = "primary"
+    DANGER = "danger"
+
+
+# Telegram's callback_data is 1-64 bytes, the tightest of the platforms
+# (https://core.telegram.org/bots/api#inlinekeyboardbutton).
+CALLBACK_MAX_BYTES = 64
+# Slack's button text is at most 75 characters, its actions block at most 25
+# elements (https://docs.slack.dev/reference/block-kit/block-elements/button-element).
+LABEL_MAX = 75
+MAX_ACTIONS = 25
+# Between action_id and payload in callback data. action_id cannot hold it.
+CALLBACK_SEPARATOR = "|"
+_URL = re.compile(r"^https?://\S+$")
+
+
+@dataclass(frozen=True)
+class Action:
+    """A follow-up button on an event (SB-2322): the app says what can be done
+    next, each sink draws it in its own platform's way.
+
+    Exactly one of:
+
+    - `action_id` (+ optional `payload`): a button that calls back. `action_id`
+      is a dotted identifier namespaced by the app (`trd.run`,
+      `mt.motw.approve`); `payload` says which thing (`NFLX`). Both travel
+      inside the button as `callback_data` (`trd.run|NFLX`), so the receiver
+      needs no state to read a press; together they fit in 64 bytes. An app
+      with more to carry stores it itself and sends a key.
+    - `url`: a button that opens a link. Needs no receiver.
+
+    Platforms with no buttons show a `url` action as a link and leave a
+    callback action out (it would do nothing there).
+    """
+
+    label: str
+    action_id: str | None = None
+    payload: str = ""
+    url: str | None = None
+    style: ActionStyle = ActionStyle.DEFAULT
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.label, str) or not self.label.strip():
+            raise ValueError("Action label must be a non-empty string")
+        if len(self.label) > LABEL_MAX:
+            raise ValueError(f"Action label must be at most {LABEL_MAX} characters")
+        object.__setattr__(self, "style", ActionStyle(self.style))
+        if not isinstance(self.payload, str):
+            raise ValueError("Action payload must be a string")
+        if (self.action_id is None) == (self.url is None):
+            raise ValueError("Action needs exactly one of action_id or url")
+        if self.url is not None:
+            if not isinstance(self.url, str) or not _URL.fullmatch(self.url):
+                raise ValueError("Action url must be an http(s) URL")
+            if self.payload:
+                raise ValueError("Action payload is for action_id buttons, not url ones")
+            return
+        if not isinstance(self.action_id, str) or not re.fullmatch(
+            KIND_PATTERN, self.action_id, flags=re.ASCII
+        ):
+            raise ValueError("Action action_id must be a dotted identifier, e.g. 'trd.run'")
+        size = len(self.callback_data.encode())
+        if size > CALLBACK_MAX_BYTES:
+            raise ValueError(
+                f"Action action_id + payload is {size} bytes; at most "
+                f"{CALLBACK_MAX_BYTES} fit in a button"
+            )
+
+    @property
+    def callback_data(self) -> str:
+        """What the button carries back: `action_id`, then `|payload` if any.
+        Empty for a url action."""
+        if self.action_id is None:
+            return ""
+        if not self.payload:
+            return self.action_id
+        return f"{self.action_id}{CALLBACK_SEPARATOR}{self.payload}"
+
+
+def parse_callback_data(data: str) -> tuple[str, str]:
+    """(action_id, payload) from a press's callback data; the inverse of
+    `Action.callback_data`. Raises ValueError on data no Action wrote."""
+    action_id, _, payload = data.partition(CALLBACK_SEPARATOR)
+    if not re.fullmatch(KIND_PATTERN, action_id, flags=re.ASCII):
+        raise ValueError("callback data does not start with an action_id")
+    return action_id, payload
+
+
 @dataclass(frozen=True)
 class Event:
     """One notification. Immutable; `links` and `tags` are copied on creation.
@@ -95,6 +188,8 @@ class Event:
     # subject, digest line, logs).
     message: str | None = None
     message_format: MessageFormat = MessageFormat.TEXT
+    # Follow-up buttons (SB-2322), in order. See Action.
+    actions: tuple[Action, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.source, str) or not self.source.strip():
@@ -117,6 +212,7 @@ class Event:
         if self.message is None and self.message_format is not MessageFormat.TEXT:
             raise ValueError("Event message_format needs a message")
         object.__setattr__(self, "links", _links(self.links))
+        object.__setattr__(self, "actions", _actions(self.actions))
         object.__setattr__(self, "tags", MappingProxyType(dict(self.tags)))
 
 
@@ -128,3 +224,15 @@ def _links(links: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
             raise ValueError("Event links must be (label, url) string pairs")
         pairs.append((label, url))
     return tuple(pairs)
+
+
+def _actions(actions: Iterable[Action]) -> tuple[Action, ...]:
+    chosen = tuple(actions)
+    if any(not isinstance(action, Action) for action in chosen):
+        raise ValueError("Event actions must be Action values")
+    if len(chosen) > MAX_ACTIONS:
+        raise ValueError(f"Event has more than {MAX_ACTIONS} actions")
+    keys = [action.callback_data or action.url for action in chosen]
+    if len(set(keys)) != len(keys):
+        raise ValueError("Event actions must not repeat the same button")
+    return chosen

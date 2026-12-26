@@ -8,10 +8,17 @@ from typing import Any, ClassVar
 
 import httpx
 
-from sb_notify.event import Event, MessageFormat
+from sb_notify.event import Action, Event, MessageFormat
 from sb_notify.formatting import Style, compose, compose_compact, truncate, utf16_len
 from sb_notify.markup import to_text
-from sb_notify.sinks.base import DeliveryResult, NotificationConfigError, ProviderError, Sink
+from sb_notify.sinks.base import (
+    Capability,
+    DeliveryResult,
+    NotificationConfigError,
+    ProviderError,
+    Sink,
+    current_actions,
+)
 
 TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
 _API = "https://api.telegram.org/bot{token}/sendMessage"
@@ -35,6 +42,25 @@ def _link(label: str, url: str) -> str:
 
 STYLE = Style(escape=escape, bold=lambda text: f"*{text}*", link=_link)
 
+# Buttons per keyboard row: three short labels fit a phone's width.
+ROW_WIDTH = 3
+
+
+def keyboard(actions: tuple[Action, ...]) -> dict[str, Any]:
+    """Event.actions as an inline keyboard, rows of ROW_WIDTH, in order.
+
+    A press on a callback button sends its `callback_data` back to the bot
+    (the receiver, SB-2323); a url button opens the link.
+    """
+    buttons = [
+        {"text": action.label, "url": action.url}
+        if action.url is not None
+        else {"text": action.label, "callback_data": action.callback_data}
+        for action in actions
+    ]
+    rows = [buttons[i : i + ROW_WIDTH] for i in range(0, len(buttons), ROW_WIDTH)]
+    return {"inline_keyboard": rows}
+
 
 class TelegramSink(Sink):
     id: ClassVar[str] = "telegram"
@@ -44,6 +70,7 @@ class TelegramSink(Sink):
         "Telegram destination must be a numeric chat_id (e.g. -1001234567890) or @channel"
     )
     message_limit: ClassVar[int] = 4096
+    capabilities: ClassVar[frozenset[Capability]] = frozenset({Capability.BUTTONS})
 
     def __init__(
         self, *, transport: httpx.BaseTransport | None = None, token: str | None = None
@@ -99,6 +126,9 @@ class TelegramSink(Sink):
 
     def _send_message(self, payload: dict[str, Any]) -> DeliveryResult:
         self.check_config()
+        actions = current_actions()
+        if actions:
+            payload = {**payload, "reply_markup": keyboard(actions)}
         url = _API.format(token=self._bot_token())
         data: Any = self._post(url, payload).json()
         if not isinstance(data, dict) or not data.get("ok"):
