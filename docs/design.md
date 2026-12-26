@@ -14,6 +14,7 @@ One call, from any SB service, script or scheduled job:
 
 ```python
 from sb_notify import notify
+
 notify(source="jt", level="warn", title="Disk 91.5% used", body="39 GB free", dedupe_key="jt:disk")
 ```
 

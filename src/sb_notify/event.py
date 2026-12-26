@@ -57,6 +57,18 @@ class Level(StrEnum):
 _SEVERITY = {Level.INFO: 0, Level.WARN: 1, Level.ERROR: 2, Level.CRITICAL: 3}
 
 
+class MessageFormat(StrEnum):
+    """What an event's pre-rendered `message` is written in.
+
+    TEXT shows literally on every platform. HTML is Telegram's HTML subset
+    (b/strong, i/em, u/ins, s/strike/del, code, pre, a href, blockquote, with
+    `&`, `<` and `>` in text escaped); each sink converts it to its own markup.
+    """
+
+    TEXT = "text"
+    HTML = "html"
+
+
 @dataclass(frozen=True)
 class Event:
     """One notification. Immutable; `links` and `tags` are copied on creation.
@@ -77,6 +89,12 @@ class Event:
     # A span of `title` a feed layout shows boxed, such as the score "4-0" in
     # "IFA 4-0 NEFC". Every other layout ignores it.
     highlight: str | None = None
+    # The whole message, already written by the caller (SB-2325). When set,
+    # sinks send it as-is instead of laying out title/body/links, and a
+    # route's format does not apply; `title` still names the event (email
+    # subject, digest line, logs).
+    message: str | None = None
+    message_format: MessageFormat = MessageFormat.TEXT
 
     def __post_init__(self) -> None:
         if not isinstance(self.source, str) or not self.source.strip():
@@ -91,6 +109,13 @@ class Event:
                 raise ValueError("Event highlight must be a non-empty part of the title")
             object.__setattr__(self, "highlight", highlight)
         object.__setattr__(self, "level", Level(self.level))
+        object.__setattr__(self, "message_format", MessageFormat(self.message_format))
+        if self.message is not None and (
+            not isinstance(self.message, str) or not self.message.strip()
+        ):
+            raise ValueError("Event message must be a non-empty string when given")
+        if self.message is None and self.message_format is not MessageFormat.TEXT:
+            raise ValueError("Event message_format needs a message")
         object.__setattr__(self, "links", _links(self.links))
         object.__setattr__(self, "tags", MappingProxyType(dict(self.tags)))
 

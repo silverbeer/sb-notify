@@ -25,8 +25,9 @@ import re
 from dataclasses import replace
 from typing import Any, ClassVar
 
-from sb_notify.event import Event
+from sb_notify.event import Event, MessageFormat
 from sb_notify.formatting import LEVEL_MARKERS, Style, compose, truncate
+from sb_notify.markup import Target, render, to_text
 from sb_notify.sinks.base import DeliveryResult, NotificationConfigError, Sink
 
 API_KEY_ENV = "RESEND_API_KEY"
@@ -73,6 +74,22 @@ def to_html(text: str) -> str:
     return "\n".join(paragraphs)
 
 
+# A pre-rendered HTML message (SB-2325) rebuilt as HTML: only the subset's
+# tags survive, every text and URL is escaped, and newlines become <br>.
+MARKUP = Target(
+    escape=lambda text: html.escape(text).replace("\n", "<br>\n"),
+    bold=lambda text: f"<b>{text}</b>",
+    italic=lambda text: f"<i>{text}</i>",
+    underline=lambda text: f"<u>{text}</u>",
+    strike=lambda text: f"<s>{text}</s>",
+    code=lambda text: f"<code>{text}</code>",
+    pre=lambda text: f"<pre>{text}</pre>",
+    link=lambda label, url: f'<a href="{html.escape(url)}">{html.escape(label)}</a>',
+    quote=lambda text: f"<blockquote>{text}</blockquote>",
+    code_escape=html.escape,
+)
+
+
 class EmailSink(Sink):
     id: ClassVar[str] = "email"
     label: ClassVar[str] = "Email"
@@ -104,14 +121,24 @@ class EmailSink(Sink):
     def _deliver_formatted(self, destination: str, text: str) -> DeliveryResult:
         return self._send(destination, subject_line(text), text)
 
-    def _send(self, destination: str, subject: str, text: str) -> DeliveryResult:
+    def _deliver_message(self, destination: str, event: Event) -> DeliveryResult:
+        """A pre-rendered message (SB-2325): the event's title is the subject."""
+        subject = truncate(" ".join(event.title.split()), SUBJECT_MAX)
+        message = event.message or ""
+        if event.message_format is MessageFormat.HTML:
+            return self._send(destination, subject, to_text(message), render(message, MARKUP))
+        return self._send(destination, subject, message)
+
+    def _send(
+        self, destination: str, subject: str, text: str, html_part: str | None = None
+    ) -> DeliveryResult:
         self.check_config()
         payload = {
             "from": os.environ[FROM_ENV],
             "to": recipients(destination),
             "subject": subject,
             "text": text,
-            "html": to_html(text),
+            "html": html_part if html_part is not None else to_html(text),
         }
         headers = {"Authorization": f"Bearer {os.environ[API_KEY_ENV]}"}
         response = self._post(_API, payload, headers=headers)
