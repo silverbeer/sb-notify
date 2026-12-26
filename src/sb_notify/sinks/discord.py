@@ -9,6 +9,7 @@ import httpx
 
 from sb_notify.event import Event
 from sb_notify.formatting import Style, compose, compose_compact, compose_feed, defang_mentions
+from sb_notify.markup import Target, render
 from sb_notify.sinks.base import Capability, DeliveryResult, Sink
 
 # Inline markup, plus "[" "]" so text cannot make a masked link that shows one
@@ -51,6 +52,25 @@ STYLE = Style(
 )
 
 
+def _code_block(text: str) -> str:
+    # A run of three backticks would close the block early.
+    return f"```\n{defang_mentions(text).replace('```', '`\u200b``')}\n```"
+
+
+# A pre-rendered HTML message (SB-2325) as Discord markdown.
+MARKUP = Target(
+    escape=escape,
+    bold=lambda text: f"**{text}**",
+    italic=lambda text: f"*{text}*",
+    underline=lambda text: f"__{text}__",
+    strike=lambda text: f"~~{text}~~",
+    code=lambda text: _code(text) or escape(text),
+    pre=_code_block,
+    link=_link,
+    quote=lambda text: "\n".join(f"> {line}" for line in text.split("\n")),
+)
+
+
 class DiscordSink(Sink):
     id: ClassVar[str] = "discord"
     label: ClassVar[str] = "Discord"
@@ -68,6 +88,9 @@ class DiscordSink(Sink):
 
     def format_feed(self, event: Event) -> str:
         return compose_feed(event, STYLE, self.message_limit)
+
+    def format_message(self, event: Event) -> str | None:
+        return render(event.message or "", MARKUP)
 
     def _deliver(self, destination: str, content: str) -> DeliveryResult:
         # Discord-flavored markdown is permissive, so plain text goes as-is.

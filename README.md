@@ -87,15 +87,34 @@ follows each post so posts that arrive together stay apart. Other platforms
 send the compact layout.
 
 ```python
-notify(source="mt-backend", kind="mt.match_final",
-       title="⚽ IFA Academy 4–0 OV Toros", highlight="4–0",
-       body="U17 AD · Showcase · Group 45", links=[("Match", url)])
+notify(
+    source="mt-backend",
+    kind="mt.match_final",
+    title="⚽ IFA Academy 4–0 OV Toros",
+    highlight="4–0",
+    body="U17 AD · Showcase · Group 45",
+    links=[("Match", url)],
+)
 ```
 
 ```
 ⚽ IFA Academy `4–0` OV Toros
 -# U17 AD · Showcase · Group 45 · [Match](https://missingtable.com/?matchId=42)
 <zero-width space: the gap>
+```
+
+An app that already writes its own messages hands one over whole with
+`message`. Every sink then sends those words, and the sink's `format` does
+not apply; `title` still names the event (email subject, digest line, logs).
+`message_format="html"` takes Telegram's HTML subset (b, i, u, s, code, pre,
+a, blockquote): Telegram sends it as written, Slack and Discord get it
+converted to their markup, and email gets an HTML part rebuilt from those
+tags only. A formatted message past a platform's limit, or HTML Telegram
+refuses to parse, goes as its plain text instead, cut with an ellipsis.
+
+```python
+notify(source="trd", kind="trd.fill", title="Filled BUY NFLX",
+       message="<b>FILLED</b> BUY NFLX 0.44 @ 64.98", message_format="html")
 ```
 
 Email goes through Resend. On the free plan (100 a day, 3,000 a month, one

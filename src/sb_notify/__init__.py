@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 
 from sb_notify.config import Config, ConfigError, load_config
-from sb_notify.event import Event, Level
+from sb_notify.event import Event, Level, MessageFormat
 from sb_notify.flush import FlushResult, SinkFlush, flush
 from sb_notify.registry import get_sink
 from sb_notify.router import (
@@ -51,6 +51,7 @@ __all__ = [
     "FlushResult",
     "InvalidDestinationError",
     "Level",
+    "MessageFormat",
     "NotificationConfigError",
     "NotifyError",
     "NotifyResult",
@@ -68,7 +69,7 @@ __all__ = [
     "notify",
 ]
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # Library convention: the host app decides where logs go. Without this, a
 # failed send with no logging configured hits Python's last-resort handler

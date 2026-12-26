@@ -34,7 +34,9 @@ from typing import Any, ClassVar
 
 import httpx
 
-from sb_notify.event import Event
+from sb_notify.event import Event, MessageFormat
+from sb_notify.formatting import truncate, utf16_len
+from sb_notify.markup import to_text
 
 
 class Capability(StrEnum):
@@ -246,6 +248,9 @@ class Sink(ABC):
         "feed" `format_feed(event)`. `compact=True` is the older spelling of
         `layout="compact"`.
         """
+        if event.message is not None:
+            # Pre-rendered (SB-2325): the caller's own words; no layout applies.
+            return self._guarded(lambda: self._deliver_message(destination, event))
         layout = layout or ("compact" if compact else "full")
         if layout == "feed":
             text = self.format_feed(event)
@@ -254,6 +259,27 @@ class Sink(ABC):
         else:
             text = self.format_event(event)
         return self._guarded(lambda: self._deliver_formatted(destination, text))
+
+    def format_message(self, event: Event) -> str | None:
+        """An HTML `event.message` in this platform's markup; None = send it as text.
+
+        Sinks override this; the default sends the plain text.
+        """
+        return None
+
+    def _deliver_message(self, destination: str, event: Event) -> DeliveryResult:
+        """Send a pre-rendered message. An HTML one goes as `format_message`, or,
+        when the platform has no markup for it or it runs past `message_limit`,
+        as its plain text cut to fit: a long message still arrives, and no tag
+        is ever split.
+        """
+        message = event.message or ""
+        if event.message_format is MessageFormat.HTML:
+            formatted = self.format_message(event)
+            if formatted is not None and utf16_len(formatted) <= self.message_limit:
+                return self._deliver_formatted(destination, formatted)
+            message = to_text(message)
+        return self._deliver(destination, truncate(message, self.message_limit))
 
     def send_in_thread(
         self, destination: str, content: str, thread_ref: str | None, thread_name: str | None

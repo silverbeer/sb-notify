@@ -6,6 +6,7 @@ from typing import ClassVar
 
 from sb_notify.event import Event
 from sb_notify.formatting import Style, compose, compose_compact
+from sb_notify.markup import Target, render
 from sb_notify.sinks.base import DeliveryResult, Sink
 
 # Slack parses <...> as links and mentions, so text containing "<!channel>"
@@ -29,6 +30,20 @@ def _link(label: str, url: str) -> str:
 
 STYLE = Style(escape=escape, bold=lambda text: f"*{text}*", link=_link)
 
+# A pre-rendered HTML message (SB-2325) as mrkdwn. Slack has no underline.
+MARKUP = Target(
+    escape=escape,
+    bold=lambda text: f"*{text}*",
+    italic=lambda text: f"_{text}_",
+    underline=lambda text: text,
+    strike=lambda text: f"~{text}~",
+    code=lambda text: f"`{text}`",
+    pre=lambda text: f"```{text}```",
+    link=_link,
+    quote=lambda text: "\n".join(f"> {line}" for line in text.split("\n")),
+    code_escape=escape,
+)
+
 
 class SlackSink(Sink):
     id: ClassVar[str] = "slack"
@@ -49,6 +64,9 @@ class SlackSink(Sink):
 
     def format_compact(self, event: Event) -> str:
         return compose_compact(event, STYLE, self.message_limit)
+
+    def format_message(self, event: Event) -> str | None:
+        return render(event.message or "", MARKUP)
 
     def _deliver(self, destination: str, content: str) -> DeliveryResult:
         # mrkdwn off: plain text shows literally, "*" and "_" included.

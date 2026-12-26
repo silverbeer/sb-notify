@@ -56,6 +56,7 @@ def test_public_api() -> None:
         "FlushResult",
         "InvalidDestinationError",
         "Level",
+        "MessageFormat",
         "NotificationConfigError",
         "NotifyError",
         "NotifyResult",
