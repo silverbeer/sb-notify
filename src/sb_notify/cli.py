@@ -41,7 +41,7 @@ from sb_notify.config import (
     RoutedSink,
     load_config,
 )
-from sb_notify.event import Event, Level
+from sb_notify.event import Action, Event, Level, MessageFormat
 from sb_notify.flush import FlushResult, flush
 from sb_notify.registry import get_sink
 from sb_notify.router import NotifyResult, NotifyStatus, deliver_to, notify
@@ -106,6 +106,27 @@ def _parser() -> argparse.ArgumentParser:
         type=_link,
         metavar="LABEL=URL",
         help="a link to show with the event; repeatable",
+    )
+    send.add_argument(
+        "--message",
+        help=(
+            "the whole message, already written; sinks send it as-is instead of "
+            "laying out title/body/links ('-' reads it from stdin)"
+        ),
+    )
+    send.add_argument(
+        "--message-format",
+        choices=[f.value for f in MessageFormat],
+        default=MessageFormat.TEXT.value,
+        help="what --message is written in: text, or Telegram's HTML subset (<hr> = section)",
+    )
+    send.add_argument(
+        "--button",
+        action="append",
+        default=[],
+        type=_link,
+        metavar="LABEL=URL",
+        help="a link button under the message (Slack, Telegram); repeatable",
     )
     send.add_argument(
         "--ignore-quiet-hours",
@@ -214,6 +235,9 @@ def _send(args: argparse.Namespace, config: Config) -> int:
             dedupe_key=args.dedupe_key,
             links=tuple(args.link),
             tags=_tags(args.tag),
+            message=_body(args.message, sys.stdin) if args.message else None,
+            message_format=MessageFormat(args.message_format),
+            actions=tuple(Action(label=label, url=url) for label, url in args.button),
         )
     except (TypeError, ValueError) as exc:
         return _error(f"invalid event: {exc}")

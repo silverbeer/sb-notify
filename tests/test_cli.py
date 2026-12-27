@@ -170,6 +170,56 @@ class TestSend:
             ("Grafana", "https://example.com/g"),
         )
 
+    def test_message_and_buttons_pass_through(
+        self, capsys: pytest.CaptureFixture[str], cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        code, _, _ = send(
+            capsys,
+            cfg,
+            "--message",
+            "<b>Disk 83%</b><hr>78 GB free",
+            "--message-format",
+            "html",
+            "--button",
+            "Create ticket=https://linear.app/team/SB/new?title=a+b&labels=adhoc",
+            "--button",
+            "Runbook=https://example.com/r",
+        )
+        assert code == cli.EXIT_OK
+        event = sinks["b"].sent[0][1]
+        assert event.message == "<b>Disk 83%</b><hr>78 GB free"
+        assert event.message_format == "html"
+        assert [(a.label, a.url) for a in event.actions] == [
+            ("Create ticket", "https://linear.app/team/SB/new?title=a+b&labels=adhoc"),
+            ("Runbook", "https://example.com/r"),
+        ]
+
+    def test_message_defaults_to_text_and_no_buttons(
+        self, capsys: pytest.CaptureFixture[str], cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        assert send(capsys, cfg)[0] == cli.EXIT_OK
+        event = sinks["b"].sent[0][1]
+        assert event.message is None
+        assert event.actions == ()
+
+    def test_message_dash_reads_stdin(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        cfg: str,
+        sinks: dict[str, StubSink],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("sys.stdin", io.StringIO("<b>hi</b>\n"))
+        assert send(capsys, cfg, "--message", "-", "--message-format", "html")[0] == cli.EXIT_OK
+        assert sinks["b"].sent[0][1].message == "<b>hi</b>"
+
+    def test_button_that_is_not_a_url_exits_2(
+        self, capsys: pytest.CaptureFixture[str], cfg: str, sinks: dict[str, StubSink]
+    ) -> None:
+        code, _, err = send(capsys, cfg, "--button", "Open=not-a-url")
+        assert code == cli.EXIT_USAGE
+        assert "url" in err
+
     def test_body_dash_reads_stdin(
         self,
         capsys: pytest.CaptureFixture[str],
@@ -312,7 +362,7 @@ class TestSend:
 
 
 class TestUsageErrors:
-    @pytest.mark.parametrize("flag", ["--link", "--tag"])
+    @pytest.mark.parametrize("flag", ["--link", "--tag", "--button"])
     @pytest.mark.parametrize("value", ["noequals", "=value", "key=", " = "])
     def test_bad_pair_exits_2(
         self,
