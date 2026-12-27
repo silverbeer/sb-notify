@@ -76,7 +76,7 @@ __all__ = [
     "receive_telegram",
 ]
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 # Library convention: the host app decides where logs go. Without this, a
 # failed send with no logging configured hits Python's last-resort handler
