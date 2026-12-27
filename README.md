@@ -371,6 +371,8 @@ sb-notify send --source jt --kind jt.disk --level warn --title "Disk 91.5% used"
 df -h | sb-notify send --source jt --title "Disk report" --body -   # body from stdin
 sb-notify send ... --json        # the NotifyResult as JSON
 sb-notify send ... --strict      # exit 1 unless every routed sink delivered
+sb-notify send ... --message '<b>Disk 83%</b><hr>78 GB free' --message-format html \
+  --button 'Create ticket=https://linear.app/team/SB/new?title=Disk'   # pre-rendered + a link button
 sb-notify send ... --dedupe-key jt:disk --no-dedupe   # skip dedupe for this one send
 
 sb-notify test slack-alerts      # a fixed test event to that one sink, ignoring routes,
@@ -421,6 +423,7 @@ op run --env-file=$HOME/.config/sb-notify/op.env -- sb-notify check
 - **0.2.0**: per-route quiet-hours opt-out (`quiet_hours = false` on a route).
 - **0.3.0**: `format = "compact"` on a sink: a two-line feed item for community channels.
 - **0.4.0**: `format = "feed"` and `Event.highlight`: a compact item for a busy feed, with the highlight boxed, the body small and a gap after each post (Discord; other platforms send compact).
+- **0.9.0**: `send --message`, `--message-format html` and `--button LABEL=URL` on the CLI: the pre-rendered message and link buttons the Python API already had (SB-2331).
 - **0.1.0**: initial release: routed alerts, direct send, CLI, dedupe and rate
   limits, quiet hours with digest.
 
