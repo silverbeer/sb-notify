@@ -114,6 +114,13 @@ converted to their markup, and email gets an HTML part rebuilt from those
 tags only. A formatted message past a platform's limit, or HTML Telegram
 refuses to parse, goes as its plain text instead, cut with an ellipsis.
 
+Two additions to that subset. `<hr>` on its own line marks a section break:
+Telegram (which has no such tag) shows a blank line, Slack draws each section
+as its own block with a divider between them and turns a first line that is
+bold and nothing else into a header, Discord and plain text show a blank line,
+and email keeps the rule. `<blockquote expandable>` is Telegram's collapsed
+quote; elsewhere it is an ordinary quote.
+
 ```python
 notify(
     source="trd",

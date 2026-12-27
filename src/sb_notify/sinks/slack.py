@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, ClassVar
 
 from sb_notify.event import Action, ActionStyle, Event
@@ -42,7 +43,9 @@ MARKUP = Target(
     link=_link,
     quote=lambda text: "\n".join(f"> {line}" for line in text.split("\n")),
     code_escape=escape,
+    rule="\x1e",  # a section break (SB-2328); never in escaped text
 )
+BREAK = "\x1e"
 
 
 # A section block's text is at most 3000 characters
@@ -73,6 +76,53 @@ def _sections(text: str, kind: str) -> list[dict[str, Any]]:
     return [{"type": "section", "text": {"type": kind, "text": chunk}} for chunk in chunks]
 
 
+# A header block's text is plain_text of at most 150 characters
+# (https://docs.slack.dev/reference/block-kit/blocks/header-block).
+HEADER_LIMIT = 150
+# A message holds at most 50 blocks.
+BLOCK_LIMIT = 50
+_BOLD_LINE = re.compile(r"^\*([^*\n]+)\*$")
+_UNESCAPES = (("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&"))
+
+
+def _plain(text: str) -> str:
+    for entity, char in _UNESCAPES:
+        text = text.replace(entity, char)
+    return text
+
+
+def sectioned(text: str) -> list[dict[str, Any]]:
+    """A message with section breaks (SB-2328) as Block Kit: each section its
+    own section block(s), a divider between sections, and a first line that is
+    bold and nothing else as a header block. Past BLOCK_LIMIT the dividers go
+    first, then the text is sent as plain sections."""
+    parts = [part.strip("\n") for part in text.split(BREAK)]
+    parts = [part for part in parts if part.strip()]
+    blocks: list[dict[str, Any]] = []
+    if parts:
+        first, _, rest = parts[0].partition("\n")
+        match = _BOLD_LINE.match(first.strip())
+        if match and len(_plain(match[1])) <= HEADER_LIMIT:
+            blocks.append(
+                {
+                    "type": "header",
+                    "text": {"type": "plain_text", "text": _plain(match[1]), "emoji": True},
+                }
+            )
+            parts[0] = rest.strip("\n")
+    for index, part in enumerate(parts):
+        if not part.strip():
+            continue
+        if index and blocks:
+            blocks.append({"type": "divider"})
+        blocks.extend(_sections(part, "mrkdwn"))
+    if len(blocks) > BLOCK_LIMIT:
+        blocks = [b for b in blocks if b["type"] != "divider"]
+    if len(blocks) > BLOCK_LIMIT:
+        blocks = _sections(text.replace(BREAK, ""), "mrkdwn")
+    return blocks[:BLOCK_LIMIT]
+
+
 def _button(index: int, action: Action) -> dict[str, Any]:
     button: dict[str, Any] = {
         "type": "button",
@@ -99,9 +149,19 @@ def with_buttons(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     SB-2323); an incoming webhook only draws them.
     """
     actions = current_actions()
+    text = payload["text"]
+    if BREAK in text:
+        blocks = sectioned(text)
+        payload = {**payload, "text": text.replace(BREAK, "")}
+        if actions:
+            blocks = blocks[: BLOCK_LIMIT - 1]
+            blocks.append(
+                {"type": "actions", "elements": [_button(i, a) for i, a in enumerate(actions)]}
+            )
+        return {**payload, "blocks": blocks}
     if not actions:
         return payload
-    blocks = _sections(payload["text"], kind)
+    blocks = _sections(text, kind)
     blocks.append({"type": "actions", "elements": [_button(i, a) for i, a in enumerate(actions)]})
     return {**payload, "blocks": blocks}
 
