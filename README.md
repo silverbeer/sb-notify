@@ -146,8 +146,25 @@ notify(
 )
 ```
 
-Pressing a button needs something listening: a bot polling Telegram for
-callback queries, a Slack app with interactivity. sb-notify only sends.
+Pressing a button needs something listening. Telegram allows one `getUpdates`
+poller per bot, so sb-notify does not poll: the app that already polls its bot
+(asking for `callback_query` updates) hands each update to `receive_telegram`.
+It reads the press, refuses a user the handler does not allow, runs the
+handler registered for the `action_id`, answers the press, and turns the
+message's buttons into one that names what was done:
+
+```python
+from sb_notify import Dispatcher, receive_telegram
+from sb_notify.sinks.telegram import TelegramSink
+
+dispatcher = Dispatcher()
+dispatcher.on("trd.run", lambda press: f"✅ let {press.payload} run", allowed_users={"123456789"})
+receive_telegram(update, dispatcher, TelegramSink(token=bot_token))
+```
+
+`TelegramSink.react(chat_id, message_id, "👀")` marks a message as being
+worked on (👍 when done; ✅ is not a reaction Telegram allows). Slack presses
+need a Slack app with interactivity, which is not built yet.
 
 Email goes through Resend. On the free plan (100 a day, 3,000 a month, one
 per recipient) a quota-exceeded answer is final and is not retried.

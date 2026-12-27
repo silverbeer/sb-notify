@@ -54,6 +54,7 @@ def test_public_api() -> None:
         "ConfigError",
         "DeliveryError",
         "DeliveryResult",
+        "Dispatcher",
         "Event",
         "FlushResult",
         "InvalidDestinationError",
@@ -63,6 +64,7 @@ def test_public_api() -> None:
         "NotifyError",
         "NotifyResult",
         "NotifyStatus",
+        "Press",
         "SinkFlush",
         "SinkOutcome",
         "StateError",
@@ -75,6 +77,7 @@ def test_public_api() -> None:
         "load_config",
         "notify",
         "parse_callback_data",
+        "receive_telegram",
     }
     for name in sb_notify.__all__:
         assert hasattr(sb_notify, name)
