@@ -87,6 +87,7 @@ MARKUP = Target(
     link=lambda label, url: f'<a href="{html.escape(url)}">{html.escape(label)}</a>',
     quote=lambda text: f"<blockquote>{text}</blockquote>",
     code_escape=html.escape,
+    rule="<hr>",
 )
 
 

@@ -10,7 +10,7 @@ import httpx
 
 from sb_notify.event import SETTLED_ACTION, Action, Event, MessageFormat
 from sb_notify.formatting import Style, compose, compose_compact, truncate, utf16_len
-from sb_notify.markup import to_text
+from sb_notify.markup import strip_rules, to_text
 from sb_notify.sinks.base import (
     Capability,
     DeliveryResult,
@@ -120,6 +120,8 @@ class TelegramSink(Sink):
         message = event.message or ""
         base: dict[str, Any] = {"chat_id": destination, "disable_web_page_preview": True}
         if event.message_format is MessageFormat.HTML:
+            # Telegram's HTML has no <hr> (SB-2328): a section break is a blank line.
+            message = strip_rules(message)
             if utf16_len(message) <= self.message_limit:
                 try:
                     return self._send_message({**base, "text": message, "parse_mode": "HTML"})

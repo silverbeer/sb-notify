@@ -11,10 +11,16 @@ plain text elsewhere). Newlines are literal, as in Telegram. Any other tag
 is dropped and its text kept, so an unexpected tag costs formatting, never
 words. Text is unescaped once on parsing, then escaped again by the target's
 own `escape`, so `&lt;b&gt;` in a message stays literal on every platform.
+
+One addition to the subset (SB-2328): `<hr>` marks a SECTION BREAK. Telegram
+has no such tag, so its sink sends a blank line in its place (`strip_rules`);
+Slack draws a divider between sections; other targets use `Target.rule`.
+`<blockquote expandable>` is Telegram's collapsed quote; elsewhere a quote.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -23,6 +29,14 @@ BOLD = frozenset({"b", "strong"})
 ITALIC = frozenset({"i", "em"})
 UNDERLINE = frozenset({"u", "ins"})
 STRIKE = frozenset({"s", "strike", "del"})
+RULE = "hr"
+_RULE_TAG = re.compile(r"<hr\s*/?>", re.IGNORECASE)
+
+
+def strip_rules(html_text: str) -> str:
+    """`html_text` with every section break (`<hr>`) removed: on its own line
+    it leaves a blank line, which is how Telegram shows a break."""
+    return _RULE_TAG.sub("", html_text)
 
 
 @dataclass
@@ -41,6 +55,9 @@ class _Parser(HTMLParser):
         self.stack = [self.root]
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == RULE:  # void: it never holds text
+            self.stack[-1].children.append(Node(RULE))
+            return
         node = Node(tag, {name: value or "" for name, value in attrs})
         self.stack[-1].children.append(node)
         self.stack.append(node)
@@ -49,6 +66,8 @@ class _Parser(HTMLParser):
         # <br/> and the like: Telegram has no void tags; keep a line break.
         if tag == "br":
             self.stack[-1].children.append("\n")
+        elif tag == RULE:
+            self.stack[-1].children.append(Node(RULE))
 
     def handle_endtag(self, tag: str) -> None:
         # Close the nearest open tag of this name; a stray end tag is ignored.
@@ -83,6 +102,9 @@ class Target:
     quote: Callable[[str], str]
     # How text inside code/pre is made literal (often not at all).
     code_escape: Callable[[str], str] = field(default=lambda text: text)
+    # What a section break (<hr>) becomes: nothing by default, so a break on
+    # its own line reads as a blank line.
+    rule: str = ""
 
 
 def render(html_text: str, target: Target) -> str:
@@ -92,6 +114,8 @@ def render(html_text: str, target: Target) -> str:
 
 def _render(node: Node, target: Target, in_code: bool) -> str:
     tag = node.tag
+    if tag == RULE:
+        return "" if in_code else target.rule
     code = in_code or tag in ("code", "pre")
     inner = "".join(
         _render(child, target, code)
